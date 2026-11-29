@@ -2,6 +2,12 @@
 
 What changed in each version of MigPad. MigPad follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.4] — 2026-11-29
+
+### Features
+
+- Find in the Markdown preview page ([#42](https://github.com/migpad/migpad/pull/42))
+
 ## [0.1.3] — 2026-10-17
 
 ### Features
