@@ -382,6 +382,8 @@ impl Workspace {
         let Some(tab) = self.tabs.get_mut(index) else { return };
         tab.previewing = !tab.previewing;
         let previewing = tab.previewing;
+        // The keyboard stays in the find bar if it was there; otherwise it goes to what shows.
+        let in_bar = self.find_bar_shown().is_some_and(|bar| bar.read(cx).focused_field(window, cx).is_some());
         if previewing {
             // The page has no text to replace: the row of the replacement hides, the search stays.
             if let Some(bar) = self.find_bar_shown() {
@@ -395,9 +397,12 @@ impl Workspace {
         if let Some(bar) = self.find_bar_shown() {
             bar.update(cx, |bar, cx| bar.reset(cx));
         }
-        // The keyboard stays in the find bar if it was there; otherwise it goes to what shows.
-        let in_bar = self.find_bar_shown().is_some_and(|bar| bar.read(cx).focused_field(window, cx).is_some());
-        if !in_bar {
+        if in_bar {
+            // The field of the replacement may have hidden with the keyboard still on it.
+            if let Some(bar) = self.find_bar_shown() {
+                bar.update(cx, |bar, cx| bar.focus_query(window, cx));
+            }
+        } else {
             self.focus_content(window, cx);
         }
         refresh_menus(cx);

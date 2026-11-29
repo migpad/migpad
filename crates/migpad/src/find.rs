@@ -219,24 +219,42 @@ impl FindBar {
         self.replacing
     }
 
+    /// Gives the keyboard to the field of the query: the row of the replacement may have gone
+    /// with the focus still on its field.
+    pub fn focus_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.find.focus_handle(cx), cx);
+    }
+
     /// Hides the row of the replacement, if it shows, and what it told: a page has no text to
-    /// replace, and what was counted of the text is not of it.
+    /// replace, and what was counted of the text is not of it. Replacing all goes on: it is the
+    /// text that changes, not the bar.
     pub fn stop_replacing(&mut self, cx: &mut Context<Self>) {
         if !self.replacing {
             return;
         }
         self.replacing = false;
-        self.told = None;
-        self.job = None;
+        if !self.replacing_all() {
+            self.told = None;
+            self.job = None;
+        }
         cx.notify();
     }
 
     /// Forgets what was told and counted: the tab shows the other side of the document now, and
     /// the count was of what it showed before.
     pub fn reset(&mut self, cx: &mut Context<Self>) {
+        if self.replacing_all() {
+            return;
+        }
         self.told = None;
         self.job = None;
         cx.notify();
+    }
+
+    /// Whether every match is being replaced: a job of its own, which outlives a change of what
+    /// the tab shows.
+    fn replacing_all(&self) -> bool {
+        matches!(self.job, Some(Job { kind: JobKind::Replace { .. }, .. }))
     }
 
     /// What the bar says now: what it told, if that still holds for what the tab shows.

@@ -358,10 +358,11 @@ impl MarkdownPreview {
         self.generation
     }
 
-    /// The selection in the text of the page, if anything is selected.
+    /// The selection in the text of the page, if there is one: where a press put it too, which a
+    /// search goes on from, as the caret of the text does.
     pub fn page_selection(&self) -> Option<Range<usize>> {
-        let (start, end) = self.ordered_selection()?;
-        let (start, end) = (self.page_text.offset(start)?, self.page_text.offset(end)?);
+        let (anchor, head) = self.selection?;
+        let (start, end) = (self.page_text.offset(anchor)?, self.page_text.offset(head)?);
         Some(start.min(end)..start.max(end))
     }
 
