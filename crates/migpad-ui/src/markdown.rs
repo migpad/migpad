@@ -87,6 +87,55 @@ struct Place {
     offset: usize,
 }
 
+/// The text of the page as it is drawn, for a search to go through: the segments shown, one to a
+/// line, and where each of them starts in it. A match of it is shown by its offsets in it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct PageText {
+    text: String,
+    starts: Vec<usize>,
+}
+
+impl PageText {
+    /// The text of `segments`, one to a line; a segment past the first lines of code shown is
+    /// given as it is shown there.
+    fn new(segments: &[&str]) -> PageText {
+        let mut text = String::new();
+        let mut starts = Vec::with_capacity(segments.len());
+        for (at, segment) in segments.iter().enumerate() {
+            if at > 0 {
+                text.push('\n');
+            }
+            starts.push(text.len());
+            text.push_str(segment);
+        }
+        PageText { text, starts }
+    }
+
+    /// The offset in the text of `place`: a place past the part of a segment shown is where that
+    /// part ends.
+    fn offset(&self, place: Place) -> Option<usize> {
+        let start = *self.starts.get(place.segment)?;
+        let end = self.end(place.segment)?;
+        Some(start + place.offset.min(end - start))
+    }
+
+    /// Where in the text the part of the segment shown ends: at the line break after it, or at
+    /// the end of the text.
+    fn end(&self, segment: usize) -> Option<usize> {
+        match self.starts.get(segment + 1) {
+            Some(next) => next.checked_sub(1),
+            None => self.starts.get(segment).map(|_| self.text.len()),
+        }
+    }
+
+    /// The place at `offset` of the text, on the boundary of a character.
+    fn place(&self, offset: usize) -> Option<Place> {
+        let offset = char_boundary(&self.text, offset.min(self.text.len()));
+        let segment = self.starts.partition_point(|&start| start <= offset).checked_sub(1)?;
+        Some(Place { segment, offset: offset - self.starts[segment] })
+    }
+}
+
 /// A diagram of the page: its source, the block it is in and its area there. The same diagram twice
 /// is laid out, enlarged and found apart.
 type DiagramKey = (String, usize, usize);
@@ -133,6 +182,10 @@ pub struct MarkdownPreview {
     /// made of them.
     starts: Vec<usize>,
     segments: Vec<SharedString>,
+    /// The text of the page for a search, in the order of reading; and how many times it changed,
+    /// which a count of matches told of it knows by.
+    page_text: PageText,
+    generation: u64,
     /// The folder of the document: images with a relative path are there.
     folder: Option<PathBuf>,
     diagrams: HashMap<(String, bool), Diagram>,
@@ -144,6 +197,11 @@ pub struct MarkdownPreview {
     selecting: bool,
     /// Whether the preview has the keyboard in the active window: the selection shows in full color.
     focused: bool,
+    /// Whether the selection shows in full color as if the preview had the focus: the find bar
+    /// that looks through it is open.
+    emphasized: bool,
+    /// A match found to show: its segment and where it is in it, until the page is laid out at it.
+    revealing: Option<Reveal>,
     /// The segments painted in the last frame, where the mouse can find them.
     layouts: Rc<RefCell<Vec<(usize, TextLayout)>>>,
     /// The areas that scroll sideways — wide tables, enlarged diagrams — by their block and their
@@ -180,6 +238,16 @@ enum Drag {
     Area { handle: ScrollHandle, grab: Pixels },
 }
 
+/// A match to show: its segment and where it is in it. The page is scrolled to its block first,
+/// and once that is drawn — one frame, which `drawn` tells of — the layout of the text says
+/// where in the block the match is.
+struct Reveal {
+    segment: usize,
+    offset: usize,
+    drawn: bool,
+    tries: u8,
+}
+
 impl MarkdownPreview {
     /// A preview that tells what is wrong with a diagram after `diagram_error`.
     pub fn new(diagram_error: SharedString, cx: &mut Context<Self>) -> Self {
@@ -189,6 +257,8 @@ impl MarkdownPreview {
             blocks: Rc::new(Vec::new()),
             starts: Vec::new(),
             segments: Vec::new(),
+            page_text: PageText::default(),
+            generation: 0,
             folder: None,
             diagrams: HashMap::new(),
             pictures: HashMap::new(),
@@ -196,6 +266,8 @@ impl MarkdownPreview {
             selection: None,
             selecting: false,
             focused: false,
+            emphasized: false,
+            revealing: None,
             layouts: Rc::default(),
             areas: HashMap::new(),
             area: (0, 0),
@@ -220,21 +292,28 @@ impl MarkdownPreview {
             // What cannot be read shows nothing rather than ending the program.
             let blocks = catch_unwind(|| markdown::parse(&markdown)).unwrap_or_default();
             let mut segments = Vec::new();
+            let mut shown = Vec::new();
             let starts = blocks
                 .iter()
                 .map(|block| {
                     let start = segments.len();
-                    block_segments(block, &mut |text| segments.push(SharedString::from(text.to_owned())));
+                    block_segments(block, &mut |text, clipped| {
+                        segments.push(SharedString::from(text.to_owned()));
+                        // Code is shown up to its first lines: the part not drawn is not searched.
+                        shown.push(if clipped { shown_code(text) } else { text });
+                    });
                     start
                 })
                 .collect::<Vec<_>>();
-            (blocks, starts, segments)
+            let page_text = PageText::new(&shown);
+            (blocks, starts, segments, page_text)
         });
         self.reading = Some(cx.spawn(async move |preview, cx| {
-            let (blocks, starts, segments) = read.await;
+            let (blocks, starts, segments, page_text) = read.await;
             let _ = preview.update(cx, |preview, cx| {
                 let scrolled = preview.list.logical_scroll_top();
                 let same = preview.segments == segments && preview.folder == folder;
+                let text_changed = preview.page_text != page_text;
                 let measure_all = blocks.len() <= MEASURED_BLOCKS;
                 if measure_all != preview.measure_all {
                     preview.list = list_state(measure_all);
@@ -245,8 +324,13 @@ impl MarkdownPreview {
                 preview.forget_unused(&blocks, folder.as_deref(), cx);
                 preview.folder = folder;
                 (preview.blocks, preview.starts, preview.segments) = (Rc::new(blocks), starts, segments);
+                if text_changed {
+                    preview.page_text = page_text;
+                    preview.generation += 1;
+                }
                 if !same {
                     preview.selection = None;
+                    preview.revealing = None;
                     // The areas and the diagrams are found by their blocks, which are others now.
                     preview.areas.clear();
                     preview.zooms.clear();
@@ -259,6 +343,82 @@ impl MarkdownPreview {
                 cx.notify();
             });
         }));
+    }
+
+    /// The text of the page as it is drawn, for a search to go through: its segments in the order
+    /// of reading, one to a line, as the page shows them. The parts of code past the first lines
+    /// shown are not in it, nor is the markup, the source of a diagram or the text of an image.
+    pub fn page_text(&self) -> &str {
+        &self.page_text.text
+    }
+
+    /// How many times the text of the page changed: what a search told of it holds while it stays
+    /// the same.
+    pub fn page_generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// The selection in the text of the page, if anything is selected.
+    pub fn page_selection(&self) -> Option<Range<usize>> {
+        let (start, end) = self.ordered_selection()?;
+        let (start, end) = (self.page_text.offset(start)?, self.page_text.offset(end)?);
+        Some(start.min(end)..start.max(end))
+    }
+
+    /// Shows the range of the text of the page: selects it, and scrolls the page so that it is in
+    /// view — to the block of the match, and, once the page is laid out there, to the match in it.
+    pub fn reveal(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
+        let (Some(start), Some(end)) = (self.page_text.place(range.start), self.page_text.place(range.end)) else {
+            return;
+        };
+        self.selection = Some((start, end));
+        // Found in view already: the page stays where it is.
+        if let Some((_, layout)) = self.layouts.borrow().iter().find(|(segment, _)| *segment == start.segment)
+            && let Some(at) = layout.position_for_index(start.offset)
+        {
+            let viewport = self.list.viewport_bounds();
+            if at.y >= viewport.top() && at.y + layout.line_height() <= viewport.bottom() {
+                self.revealing = None;
+                cx.notify();
+                return;
+            }
+        }
+        let Some(block) = self.block_of_segment(start.segment) else { return };
+        self.list.scroll_to(ListOffset { item_ix: block, offset_in_item: px(0.) });
+        self.revealing = Some(Reveal { segment: start.segment, offset: start.offset, drawn: false, tries: 0 });
+        cx.notify();
+    }
+
+    /// Whether the selection shows in full color, as it does while the find bar is open.
+    pub fn is_emphasized(&self) -> bool {
+        self.emphasized
+    }
+
+    /// Shows the selection in full color while the page does not have the focus: the find bar
+    /// that looks through it has.
+    pub fn set_emphasized(&mut self, emphasized: bool, cx: &mut Context<Self>) {
+        self.emphasized = emphasized;
+        cx.notify();
+    }
+
+    /// The block that the segment `segment` belongs to: the last one that starts at or before it.
+    fn block_of_segment(&self, segment: usize) -> Option<usize> {
+        self.starts.partition_point(|&start| start <= segment).checked_sub(1)
+    }
+
+    /// Scrolls the page so that the match at `offset` in the segment of `layout` is in view, a
+    /// third of the page from the top — if it is not in view already.
+    fn scroll_to_match(&mut self, layout: &TextLayout, offset: usize, segment: usize) {
+        let Some(at) = layout.position_for_index(offset) else { return };
+        let viewport = self.list.viewport_bounds();
+        if at.y >= viewport.top() && at.y + layout.line_height() <= viewport.bottom() {
+            return;
+        }
+        let Some(block) = self.block_of_segment(segment) else { return };
+        let Some(item) = self.list.bounds_for_item(block) else { return };
+        let inside = at.y - item.top();
+        let offset_in_item = (inside - viewport.size.height / 3.).max(px(0.));
+        self.list.scroll_to(ListOffset { item_ix: block, offset_in_item });
     }
 
     /// Lets go of the diagrams and images no longer in `blocks`, and reads again those whose
@@ -309,7 +469,7 @@ impl MarkdownPreview {
     }
 
     /// The text selected, segments on lines of their own.
-    fn selected_text(&self) -> Option<String> {
+    pub fn selected_text(&self) -> Option<String> {
         let (start, end) = self.ordered_selection()?;
         let mut text = String::new();
         for segment in start.segment..=end.segment.min(self.segments.len().saturating_sub(1)) {
@@ -954,7 +1114,8 @@ impl MarkdownPreview {
     fn text(&self, text: &Text, segment: Option<usize>, cx: &Context<Self>) -> AnyElement {
         let theme = theme(cx);
         let selected = segment.and_then(|segment| self.selected_in(segment, &text.text));
-        let selection = if self.focused { theme.editor.selection } else { theme.editor.selection_inactive };
+        let selection =
+            if self.focused || self.emphasized { theme.editor.selection } else { theme.editor.selection_inactive };
         let mut highlights = Vec::with_capacity(text.runs.len() + 2);
         let mut fonts = Vec::new();
         for run in &text.runs {
@@ -1027,10 +1188,7 @@ impl MarkdownPreview {
     ) -> AnyElement {
         let theme = theme(cx);
         let code = code.strip_suffix('\n').unwrap_or(code);
-        let shown = match code.match_indices('\n').nth(CODE_LINES - 1) {
-            Some((end, _)) => &code[..end],
-            None => code,
-        };
+        let shown = shown_code(code);
         let text = self.text(&plain(shown), segment.as_deref().copied(), cx);
         if let Some(segment) = segment {
             *segment += 1;
@@ -1247,6 +1405,33 @@ impl Focusable for MarkdownPreview {
 impl Render for MarkdownPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.focused = self.focus.contains_focused(window, cx) && window.is_window_active();
+        // A match found: the page was scrolled to its block, and once that is laid out, where the
+        // match is in it is known — a frame after the scrolling, when the layouts are of it.
+        if let Some(reveal) = &mut self.revealing {
+            if !reveal.drawn {
+                reveal.drawn = true;
+                window.request_animation_frame();
+            } else {
+                let laid = self
+                    .layouts
+                    .borrow()
+                    .iter()
+                    .find(|(segment, _)| *segment == reveal.segment)
+                    .map(|(_, layout)| layout.clone());
+                match laid {
+                    Some(layout) => {
+                        let (offset, segment) = (reveal.offset, reveal.segment);
+                        self.revealing = None;
+                        self.scroll_to_match(&layout, offset, segment);
+                    }
+                    None if reveal.tries < 5 => {
+                        reveal.tries += 1;
+                        window.request_animation_frame();
+                    }
+                    None => self.revealing = None,
+                }
+            }
+        }
         let theme = theme(cx);
         // Painted before the blocks: the segments and diagrams of the last frame go, those painted now
         // come.
@@ -1446,20 +1631,29 @@ fn area_thumb(handle: &ScrollHandle, track: Pixels) -> Option<(Pixels, Pixels)> 
     Some(((track - width) * (f32::from(offset) / f32::from(max)), width))
 }
 
+/// The part of `code`, without its last line break, that the page lays out: its first lines.
+fn shown_code(code: &str) -> &str {
+    match code.match_indices('\n').nth(CODE_LINES - 1) {
+        Some((end, _)) => &code[..end],
+        None => code,
+    }
+}
+
 /// The calls `text` gets for each segment of `block`, in order: what the preview draws as one run
-/// of text.
-fn block_segments(block: &Block, text: &mut impl FnMut(&str)) {
-    let inlines = |content: &[Inline], text: &mut dyn FnMut(&str)| {
+/// of text. The second argument tells whether the segment is drawn up to its first lines — code,
+/// HTML — and past them neither shown nor searched.
+fn block_segments<'a>(block: &'a Block, text: &mut impl FnMut(&'a str, bool)) {
+    let inlines = |content: &'a [Inline], text: &mut dyn FnMut(&'a str, bool)| {
         for inline in content {
             if let Inline::Text(run) = inline {
-                text(&run.text);
+                text(&run.text, false);
             }
         }
     };
     match block {
         Block::Heading { content, .. } | Block::Paragraph(content) => inlines(content, text),
-        Block::Code { code, .. } => text(code.strip_suffix('\n').unwrap_or(code)),
-        Block::Html(html) => text(html.strip_suffix('\n').unwrap_or(html)),
+        Block::Code { code, .. } => text(code.strip_suffix('\n').unwrap_or(code), true),
+        Block::Html(html) => text(html.strip_suffix('\n').unwrap_or(html), true),
         Block::Mermaid(_) | Block::Rule => {}
         Block::Quote(blocks) => blocks.iter().for_each(|block| block_segments(block, text)),
         Block::List { items, .. } => {
@@ -1745,7 +1939,7 @@ mod tests {
         );
         let mut segments = Vec::new();
         for block in &blocks {
-            block_segments(block, &mut |text| segments.push(text.to_owned()));
+            block_segments(block, &mut |text, _| segments.push(text.to_owned()));
         }
         assert_eq!(segments, ["a", "b ", " c", "d", "e", "f", "g", "h", "i"]);
         let (mut sources, mut urls) = (Vec::new(), Vec::new());
@@ -1753,6 +1947,52 @@ mod tests {
             block_resources(block, &mut sources, &mut urls);
         }
         assert_eq!((sources, urls), (vec!["x\n"], vec!["x.png"]));
+    }
+
+    #[test]
+    fn the_text_of_the_page_lies_segment_after_segment() {
+        let page = PageText::new(&["ab", "", "кот"]);
+        assert_eq!(page.text, "ab\n\nкот");
+        assert_eq!(page.starts, [0, 3, 4]);
+        // Every boundary of a character maps to a place and back.
+        for offset in (0..=page.text.len()).filter(|&offset| page.text.is_char_boundary(offset)) {
+            let place = page.place(offset).unwrap();
+            assert_eq!(page.offset(place), Some(offset), "at {offset}");
+        }
+        assert_eq!(page.place(0), Some(Place { segment: 0, offset: 0 }));
+        assert_eq!(page.place(2), Some(Place { segment: 0, offset: 2 }));
+        assert_eq!(page.place(3), Some(Place { segment: 1, offset: 0 }));
+        assert_eq!(page.place(4), Some(Place { segment: 2, offset: 0 }));
+        assert_eq!(page.place(10), Some(Place { segment: 2, offset: 6 }));
+        // Inside a character the place goes back to where it starts.
+        assert_eq!(page.place(7), Some(Place { segment: 2, offset: 2 }));
+        // Empty page: no places, no offsets.
+        let empty = PageText::default();
+        assert_eq!(empty.text, "");
+        assert_eq!(empty.place(0), None);
+        assert_eq!(empty.offset(Place::default()), None);
+    }
+
+    #[test]
+    fn a_place_past_the_part_shown_ends_where_that_part_ends() {
+        // The segments of the page are what is shown of them: a place past that is its end.
+        let page = PageText::new(&["ab", "cd"]);
+        assert_eq!(page.offset(Place { segment: 0, offset: 50 }), Some(2));
+        assert_eq!(page.offset(Place { segment: 1, offset: 3 }), Some(5));
+        assert_eq!(page.offset(Place { segment: 2, offset: 0 }), None);
+        assert_eq!(page.place(2), Some(Place { segment: 0, offset: 2 }));
+        assert_eq!(page.place(3), Some(Place { segment: 1, offset: 0 }));
+    }
+
+    #[test]
+    fn code_is_shown_up_to_its_first_lines() {
+        let lines: String = (0..CODE_LINES + 5).map(|line| format!("line {line}\n")).collect();
+        let shown = shown_code(lines.strip_suffix('\n').unwrap_or(&lines));
+        assert_eq!(shown.lines().count(), CODE_LINES);
+        assert!(shown.starts_with("line 0\n"));
+        assert!(shown.ends_with(&format!("line {}", CODE_LINES - 1)));
+        assert_eq!(shown_code("старый\nтекст"), "старый\nтекст");
+        assert_eq!(shown_code(""), "");
     }
 
     #[test]
