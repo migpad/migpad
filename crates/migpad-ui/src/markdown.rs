@@ -136,8 +136,12 @@ impl PageText {
     }
 
     /// The text of `range`, its segments on lines of their own, if it is not longer than `most`
-    /// bytes: a selection of a whole page is told to be too long before it is gathered.
+    /// bytes: a selection of a whole page, or of one huge segment, is told to be too long before
+    /// any of it is gathered.
     fn slice(&self, range: Range<usize>, most: usize) -> Option<String> {
+        if range.len() > most {
+            return None;
+        }
         let (first, last) = (self.place(range.start)?.segment, self.place(range.end)?.segment);
         let mut text = String::new();
         for segment in first..=last {
@@ -149,7 +153,11 @@ impl PageText {
                 text.push('\n');
             }
             if from < to {
-                text.push_str(self.text.get(start + from..start + to)?);
+                let piece = self.text.get(start + from..start + to)?;
+                if text.len() + piece.len() > most {
+                    return None;
+                }
+                text.push_str(piece);
             }
             if text.len() > most {
                 return None;
@@ -2063,8 +2071,11 @@ mod tests {
         assert_eq!(page.slice(0..2, 100).as_deref(), Some("ab"));
         assert_eq!(page.slice(3..9, 100).as_deref(), Some("код"));
         assert_eq!(page.slice(3..page.text.len(), 100).as_deref(), Some("код\ncd"));
-        // Too long: told before anything is gathered.
+        // Too long: told before anything is gathered, one huge segment too.
         assert_eq!(page.slice(0..page.text.len(), 5), None);
+        let huge = "x".repeat(50);
+        let one = PageText::new(&[huge.as_str()]);
+        assert_eq!(one.slice(0..50, 10), None);
         assert_eq!(page.slice(0..0, 100), None);
     }
 
