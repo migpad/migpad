@@ -134,6 +134,29 @@ impl PageText {
         let segment = self.starts.partition_point(|&start| start <= offset).checked_sub(1)?;
         Some(Place { segment, offset: offset - self.starts[segment] })
     }
+
+    /// The text of `range`, its segments on lines of their own, if it is not longer than `most`
+    /// bytes: a selection of a whole page is told to be too long before it is gathered.
+    fn slice(&self, range: Range<usize>, most: usize) -> Option<String> {
+        let (first, last) = (self.place(range.start)?.segment, self.place(range.end)?.segment);
+        let mut text = String::new();
+        for segment in first..=last {
+            let start = self.starts[segment];
+            let end = self.end(segment)?;
+            let from = range.start.clamp(start, end) - start;
+            let to = range.end.clamp(start, end) - start;
+            if segment != first {
+                text.push('\n');
+            }
+            if from < to {
+                text.push_str(self.text.get(start + from..start + to)?);
+            }
+            if text.len() > most {
+                return None;
+            }
+        }
+        (!text.is_empty()).then_some(text)
+    }
 }
 
 /// A diagram of the page: its source, the block it is in and its area there. The same diagram twice
@@ -366,6 +389,13 @@ impl MarkdownPreview {
         Some(start.min(end)..start.max(end))
     }
 
+    /// The selected text of the page, its segments on lines of their own, if it is not longer
+    /// than `most` bytes — what Find puts in its field. Less than Copy takes: the part of a code
+    /// block not shown is not in it.
+    pub fn selected_page_text(&self, most: usize) -> Option<String> {
+        self.page_text.slice(self.page_selection()?, most)
+    }
+
     /// Shows the range of the text of the page: selects it, and scrolls the page so that it is in
     /// view — to the block of the match, and, once the page is laid out there, to the match in it.
     pub fn reveal(&mut self, range: Range<usize>, cx: &mut Context<Self>) {
@@ -373,12 +403,15 @@ impl MarkdownPreview {
             return;
         };
         self.selection = Some((start, end));
-        // Found in view already: the page stays where it is.
+        // Found in view already: the page stays where it is — unless a wide table hides it.
         if let Some((_, layout)) = self.layouts.borrow().iter().find(|(segment, _)| *segment == start.segment)
             && let Some(at) = layout.position_for_index(start.offset)
         {
             let viewport = self.list.viewport_bounds();
-            if at.y >= viewport.top() && at.y + layout.line_height() <= viewport.bottom() {
+            if at.y >= viewport.top()
+                && at.y + layout.line_height() <= viewport.bottom()
+                && !self.area_hides(start.segment, at)
+            {
                 self.revealing = None;
                 cx.notify();
                 return;
@@ -407,19 +440,64 @@ impl MarkdownPreview {
         self.starts.partition_point(|&start| start <= segment).checked_sub(1)
     }
 
+    /// Whether the match at `at` in the segment `segment` is hidden by a wide table that scrolls
+    /// sideways: its column is past the edge of the table's view.
+    fn area_hides(&self, segment: usize, at: Point<Pixels>) -> bool {
+        let Some(block) = self.block_of_segment(segment) else { return false };
+        self.areas.iter().any(|((of, _), handle)| {
+            *of == block && {
+                let bounds = handle.bounds();
+                handle.max_offset().x > px(0.)
+                    && at.y >= bounds.top()
+                    && at.y <= bounds.bottom()
+                    && (at.x < bounds.left() || at.x > bounds.right())
+            }
+        })
+    }
+
+    /// Scrolls sideways the area of the block of `segment` the match at `at` is in, if it is a
+    /// wide table and the match is past its edge, so that the match is in view; tells whether it
+    /// scrolled.
+    fn scroll_area_to_match(&self, segment: usize, at: Point<Pixels>) -> bool {
+        let Some(block) = self.block_of_segment(segment) else { return false };
+        let margin = px(24.);
+        let mut scrolled = false;
+        for ((of, _), handle) in &self.areas {
+            let bounds = handle.bounds();
+            let max = handle.max_offset().x;
+            if *of != block || max <= px(0.) || at.y < bounds.top() || at.y > bounds.bottom() {
+                continue;
+            }
+            let delta = if at.x < bounds.left() + margin {
+                at.x - (bounds.left() + margin)
+            } else if at.x > bounds.right() - margin {
+                at.x - (bounds.right() - margin)
+            } else {
+                continue;
+            };
+            let offset = handle.offset();
+            handle.set_offset(point((offset.x - delta).clamp(-max, px(0.)), offset.y));
+            scrolled = true;
+        }
+        scrolled
+    }
+
     /// Scrolls the page so that the match at `offset` in the segment of `layout` is in view, a
-    /// third of the page from the top — if it is not in view already.
-    fn scroll_to_match(&mut self, layout: &TextLayout, offset: usize, segment: usize) {
-        let Some(at) = layout.position_for_index(offset) else { return };
+    /// third of the page from the top — if it is not in view already; a wide table it is in scrolls
+    /// sideways to it. Tells whether it scrolled an area, which the next frame shows.
+    fn scroll_to_match(&mut self, layout: &TextLayout, offset: usize, segment: usize) -> bool {
+        let Some(at) = layout.position_for_index(offset) else { return false };
+        let scrolled = self.scroll_area_to_match(segment, at);
         let viewport = self.list.viewport_bounds();
         if at.y >= viewport.top() && at.y + layout.line_height() <= viewport.bottom() {
-            return;
+            return scrolled;
         }
-        let Some(block) = self.block_of_segment(segment) else { return };
-        let Some(item) = self.list.bounds_for_item(block) else { return };
+        let Some(block) = self.block_of_segment(segment) else { return scrolled };
+        let Some(item) = self.list.bounds_for_item(block) else { return scrolled };
         let inside = at.y - item.top();
         let offset_in_item = (inside - viewport.size.height / 3.).max(px(0.));
         self.list.scroll_to(ListOffset { item_ix: block, offset_in_item });
+        scrolled
     }
 
     /// Lets go of the diagrams and images no longer in `blocks`, and reads again those whose
@@ -1423,7 +1501,10 @@ impl Render for MarkdownPreview {
                     Some(layout) => {
                         let (offset, segment) = (reveal.offset, reveal.segment);
                         self.revealing = None;
-                        self.scroll_to_match(&layout, offset, segment);
+                        // A table scrolled sideways shows the match in the next frame.
+                        if self.scroll_to_match(&layout, offset, segment) {
+                            window.request_animation_frame();
+                        }
                     }
                     None if reveal.tries < 5 => {
                         reveal.tries += 1;
@@ -1972,6 +2053,19 @@ mod tests {
         assert_eq!(empty.text, "");
         assert_eq!(empty.place(0), None);
         assert_eq!(empty.offset(Place::default()), None);
+    }
+
+    #[test]
+    fn a_selection_of_the_page_is_gathered_up_to_a_limit() {
+        let page = PageText::new(&["ab", "код", "cd"]);
+        assert_eq!(page.text, "ab\nкод\ncd");
+        assert_eq!(page.slice(0..page.text.len(), 100).as_deref(), Some("ab\nкод\ncd"));
+        assert_eq!(page.slice(0..2, 100).as_deref(), Some("ab"));
+        assert_eq!(page.slice(3..9, 100).as_deref(), Some("код"));
+        assert_eq!(page.slice(3..page.text.len(), 100).as_deref(), Some("код\ncd"));
+        // Too long: told before anything is gathered.
+        assert_eq!(page.slice(0..page.text.len(), 5), None);
+        assert_eq!(page.slice(0..0, 100), None);
     }
 
     #[test]

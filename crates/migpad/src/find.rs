@@ -510,20 +510,22 @@ fn told_text(told: &Told) -> (String, bool) {
 }
 
 /// The selected text, if it is a line or a part of one: what Find puts in its field — from the
-/// page shown, or from the text.
+/// page shown, or from the text. A selection over 1024 bytes is not gathered at all: Select All
+/// of a large document would copy it whole for nothing.
 fn selected_line(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> Option<String> {
+    const MOST: usize = 1024;
     let text = if workspace.previewing(cx) {
-        workspace.page_of(window, cx)?.read(cx).selected_text()?
+        workspace.page_of(window, cx)?.read(cx).selected_page_text(MOST)?
     } else {
         let selection = workspace.editor().read(cx).selection();
         let range = selection.anchor.min(selection.head)..selection.anchor.max(selection.head);
-        if range.is_empty() {
+        if range.is_empty() || range.len() > MOST {
             return None;
         }
         let bytes = workspace.document().read(cx).text().to_vec(range);
         String::from_utf8_lossy(&bytes).into_owned()
     };
-    (text.len() <= 1024 && !text.contains(['\n', '\r'])).then_some(text)
+    (text.len() <= MOST && !text.contains(['\n', '\r'])).then_some(text)
 }
 
 /// Find… and Replace…: shows the bar of the window, its field of the query with the selected text.
