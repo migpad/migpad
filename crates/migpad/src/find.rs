@@ -17,7 +17,7 @@ use migpad_core::history::{EditKind, Selection};
 use migpad_core::search::{MatchWalk, Query, QueryError, Search, Template};
 use migpad_core::text::TextStore;
 use migpad_editor::{ContextMenuEvent, EditorView};
-use migpad_ui::{Button, TextField, theme};
+use migpad_ui::{Button, MarkdownPreview, TextField, theme};
 
 use crate::keys;
 use crate::modules::find::{
@@ -81,25 +81,45 @@ enum Told {
     TooLong,
 }
 
-/// What a told result is about: it holds while the document has this text, and the selection is
-/// the match told of, if one is.
+/// The text a search goes through: that of the document of the active tab, or of the page that
+/// the tab shows instead — a Markdown preview, whose text is what is drawn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Target {
+    Document { document: EntityId, version: u64 },
+    Page { page: EntityId, generation: u64 },
+}
+
+/// What a told result is about: it holds while the target has this text, and the selection is the
+/// match told of, if one is.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct About {
-    document: EntityId,
-    version: u64,
+    target: Target,
     selection: Option<Range<usize>>,
 }
 
-/// A walk over the matches of a large document a part a frame: counting them, or collecting their
+impl About {
+    /// Whether what is told still holds: the text is the same one, and the selection in it is
+    /// the match told of, if one was.
+    fn holds(&self, target: &Target, selected: &Range<usize>) -> bool {
+        self.target == *target && self.selection.as_ref().is_none_or(|told| told == selected)
+    }
+}
+
+/// A walk over the matches of a large text a part a frame: counting them, or collecting their
 /// replacements. It stops when the text changes.
 struct Job {
-    document: WeakEntity<Document>,
-    version: u64,
+    source: Source,
     search: Search,
     walk: MatchWalk,
     kind: JobKind,
     /// Does the parts after the first; dropped, it stops.
     _task: Option<Task<()>>,
+}
+
+/// The text a job goes through, and which of its versions the job works on.
+enum Source {
+    Document { document: WeakEntity<Document>, version: u64 },
+    Page { page: WeakEntity<MarkdownPreview>, generation: u64 },
 }
 
 enum JobKind {
@@ -199,19 +219,51 @@ impl FindBar {
         self.replacing
     }
 
-    /// What the bar says now: what it told, if that still holds for the document of the window.
+    /// Gives the keyboard to the field of the query: the row of the replacement may have gone
+    /// with the focus still on its field.
+    pub fn focus_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.find.focus_handle(cx), cx);
+    }
+
+    /// Hides the row of the replacement, if it shows, and what it told: a page has no text to
+    /// replace, and what was counted of the text is not of it. Replacing all goes on: it is the
+    /// text that changes, not the bar.
+    pub fn stop_replacing(&mut self, cx: &mut Context<Self>) {
+        if !self.replacing {
+            return;
+        }
+        self.replacing = false;
+        if !self.replacing_all() {
+            self.told = None;
+            self.job = None;
+        }
+        cx.notify();
+    }
+
+    /// Forgets what was told and counted: the tab shows the other side of the document now, and
+    /// the count was of what it showed before.
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
+        if self.replacing_all() {
+            return;
+        }
+        self.told = None;
+        self.job = None;
+        cx.notify();
+    }
+
+    /// Whether every match is being replaced: a job of its own, which outlives a change of what
+    /// the tab shows.
+    fn replacing_all(&self) -> bool {
+        matches!(self.job, Some(Job { kind: JobKind::Replace { .. }, .. }))
+    }
+
+    /// What the bar says now: what it told, if that still holds for what the tab shows.
     fn status(&self, cx: &App) -> Option<(String, bool)> {
         let (told, about) = self.told.as_ref()?;
         if let Some(about) = about {
             let workspace = self.workspace.upgrade()?;
-            let workspace = workspace.read(cx);
-            let document = workspace.document();
-            let selection = workspace.editor().read(cx).selection();
-            let selected = selection.anchor.min(selection.head)..selection.anchor.max(selection.head);
-            let holds = document.entity_id() == about.document
-                && document.read(cx).version() == about.version
-                && about.selection.as_ref().is_none_or(|told| *told == selected);
-            if !holds {
+            let (target, selected) = target_and_selection(workspace.read(cx), cx)?;
+            if !about.holds(&target, &selected) {
                 return None;
             }
         }
@@ -233,10 +285,41 @@ impl FindBar {
             return;
         }
         let version = document.read(cx).version();
-        let about = Some(About { document: document.entity_id(), version, selection: Some(found.clone()) });
+        let target = Target::Document { document: document.entity_id(), version };
+        self.count_of(Source::Document { document: document.downgrade(), version }, target, search, found, wrapped, cx);
+    }
+
+    /// Counts the matches of `search` in the page for the match `found`, as in a document: the
+    /// count holds while the text of the page stays as it is.
+    fn count_page(
+        &mut self,
+        page: &Entity<MarkdownPreview>,
+        search: Search,
+        found: Range<usize>,
+        wrapped: Option<Wrap>,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(self.job, Some(Job { kind: JobKind::Replace { .. }, .. })) {
+            return;
+        }
+        let generation = page.read(cx).page_generation();
+        let target = Target::Page { page: page.entity_id(), generation };
+        self.count_of(Source::Page { page: page.downgrade(), generation }, target, search, found, wrapped, cx);
+    }
+
+    fn count_of(
+        &mut self,
+        source: Source,
+        target: Target,
+        search: Search,
+        found: Range<usize>,
+        wrapped: Option<Wrap>,
+        cx: &mut Context<Self>,
+    ) {
+        let about = Some(About { target, selection: Some(found.clone()) });
         self.tell(Told::Found { index: None, total: None, wrapped }, about, cx);
         let kind = JobKind::Count { found, wrapped, before: 0, total: 0 };
-        self.run(document, version, search, kind, cx);
+        self.run(source, search, kind, cx);
     }
 
     /// Replaces every match of `search` in `document` with `template`, as one undo step from
@@ -251,15 +334,17 @@ impl FindBar {
         cx: &mut Context<Self>,
     ) {
         let version = document.read(cx).version();
-        let about = Some(About { document: document.entity_id(), version, selection: None });
+        let target = Target::Document { document: document.entity_id(), version };
+        let about = Some(About { target, selection: None });
         self.tell(Told::Replacing(0), about, cx);
         let kind = JobKind::Replace { template, replacements: Vec::new(), selection };
-        self.run(document, version, search, kind, cx);
+        self.run(Source::Document { document: document.downgrade(), version }, search, kind, cx);
     }
 
     fn replaced(&mut self, document: &Entity<Document>, replaced: Result<usize, EditError>, cx: &mut Context<Self>) {
         let doc = document.read(cx);
-        let about = Some(About { document: document.entity_id(), version: doc.version(), selection: None });
+        let target = Target::Document { document: document.entity_id(), version: doc.version() };
+        let about = Some(About { target, selection: None });
         let told = match replaced {
             Ok(0) => Told::NotFound,
             Ok(count) => Told::Replaced(count),
@@ -269,16 +354,9 @@ impl FindBar {
     }
 
     /// Does the first part of a job now, and the rest a part a frame.
-    fn run(
-        &mut self,
-        document: &Entity<Document>,
-        version: u64,
-        search: Search,
-        kind: JobKind,
-        cx: &mut Context<Self>,
-    ) {
+    fn run(&mut self, source: Source, search: Search, kind: JobKind, cx: &mut Context<Self>) {
         let walk = MatchWalk::new(0);
-        self.job = Some(Job { document: document.downgrade(), version, search, walk, kind, _task: None });
+        self.job = Some(Job { source, search, walk, kind, _task: None });
         if self.job_step(cx) {
             return;
         }
@@ -298,44 +376,26 @@ impl FindBar {
 
     /// One part of the job: returns whether it is over — done, or stopped by a change of the text.
     fn job_step(&mut self, cx: &mut Context<Self>) -> bool {
-        let Some(job) = &mut self.job else { return true };
-        let Some(document) = job.document.upgrade() else {
-            self.job = None;
-            return true;
+        // The text the job goes through, if it is still the one the job started on.
+        let live = match self.job.as_ref().map(|job| &job.source) {
+            None => return true,
+            Some(Source::Document { document, version }) => match document.upgrade() {
+                Some(document) if document.read(cx).version() == *version => Live::Document(document),
+                _ => return self.stopped(cx),
+            },
+            Some(Source::Page { page, generation }) => match page.upgrade() {
+                Some(page) if page.read(cx).page_generation() == *generation => Live::Page(page),
+                _ => return self.stopped(cx),
+            },
         };
-        if document.read(cx).version() != job.version {
-            if matches!(job.kind, JobKind::Replace { .. }) {
-                self.told = None;
-                cx.notify();
-            }
-            self.job = None;
-            return true;
-        }
         let deadline = Instant::now() + STEP;
-        let (done, len) = document.update(cx, |doc, _| {
-            let text = doc.contiguous_text();
-            let mut done = false;
-            for i in 1.. {
-                let Some(found) = job.walk.next(&job.search, text) else {
-                    done = true;
-                    break;
-                };
-                match &mut job.kind {
-                    JobKind::Count { found: told, before, total, .. } => {
-                        *before += usize::from(found.start < told.start);
-                        *total += 1;
-                    }
-                    JobKind::Replace { template, replacements, .. } => {
-                        let replacement = job.search.replacement(text, found.clone(), template);
-                        replacements.push((found, replacement.expect("a match just found")));
-                    }
-                }
-                if i % CHECK_EVERY == 0 && Instant::now() >= deadline {
-                    break;
-                }
+        let (done, len) = match live {
+            Live::Document(document) => document.update(cx, |doc, _| self.walk_step(doc.contiguous_text(), deadline)),
+            Live::Page(page) => {
+                let page = page.read(cx);
+                self.walk_step(page.page_text().as_bytes(), deadline)
             }
-            (done, text.len())
-        });
+        };
         let Some(job) = self.job.take() else { return true };
         if !done {
             if let JobKind::Replace { .. } = job.kind {
@@ -358,6 +418,8 @@ impl FindBar {
                 cx.notify();
             }
             JobKind::Replace { replacements, selection, .. } => {
+                let Source::Document { document, .. } = job.source else { return true };
+                let Some(document) = document.upgrade() else { return true };
                 let replaced = document.update(cx, |doc, cx| {
                     let replaced = doc.apply_replacements(&replacements, selection, Instant::now());
                     if replaced.is_ok_and(|count| count > 0) {
@@ -370,6 +432,48 @@ impl FindBar {
         }
         true
     }
+
+    /// Stops the job: the text it went through changed under it.
+    fn stopped(&mut self, cx: &mut Context<Self>) -> bool {
+        if matches!(self.job, Some(Job { kind: JobKind::Replace { .. }, .. })) {
+            self.told = None;
+            cx.notify();
+        }
+        self.job = None;
+        true
+    }
+
+    /// Goes through `text` from where the job is, for a while: tells whether it is over.
+    fn walk_step(&mut self, text: &[u8], deadline: Instant) -> (bool, usize) {
+        let Some(job) = &mut self.job else { return (true, text.len()) };
+        let mut done = false;
+        for i in 1.. {
+            let Some(found) = job.walk.next(&job.search, text) else {
+                done = true;
+                break;
+            };
+            match &mut job.kind {
+                JobKind::Count { found: told, before, total, .. } => {
+                    *before += usize::from(found.start < told.start);
+                    *total += 1;
+                }
+                JobKind::Replace { template, replacements, .. } => {
+                    let replacement = job.search.replacement(text, found.clone(), template);
+                    replacements.push((found, replacement.expect("a match just found")));
+                }
+            }
+            if i % CHECK_EVERY == 0 && Instant::now() >= deadline {
+                break;
+            }
+        }
+        (done, text.len())
+    }
+}
+
+/// The text a job goes through, the entity of it taken for the step.
+enum Live {
+    Document(Entity<Document>),
+    Page(Entity<MarkdownPreview>),
 }
 
 /// Opens the context menu of the field `field` of a bar, as its view asks: the window opens it.
@@ -405,30 +509,40 @@ fn told_text(told: &Told) -> (String, bool) {
     }
 }
 
-/// The selected text, if it is a line or a part of one: what Find puts in its field.
-fn selected_line(workspace: &Workspace, cx: &App) -> Option<String> {
-    let selection = workspace.editor().read(cx).selection();
-    let range = selection.anchor.min(selection.head)..selection.anchor.max(selection.head);
-    if range.is_empty() || range.len() > 1024 {
-        return None;
-    }
-    let bytes = workspace.document().read(cx).text().to_vec(range);
-    let text = String::from_utf8_lossy(&bytes);
-    (!text.contains(['\n', '\r'])).then(|| text.into_owned())
+/// The selected text, if it is a line or a part of one: what Find puts in its field — from the
+/// page shown, or from the text. A selection over 1024 bytes is not gathered at all: Select All
+/// of a large document would copy it whole for nothing.
+fn selected_line(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) -> Option<String> {
+    const MOST: usize = 1024;
+    let text = if workspace.previewing(cx) {
+        workspace.page_of(window, cx)?.read(cx).selected_page_text(MOST)?
+    } else {
+        let selection = workspace.editor().read(cx).selection();
+        let range = selection.anchor.min(selection.head)..selection.anchor.max(selection.head);
+        if range.is_empty() || range.len() > MOST {
+            return None;
+        }
+        let bytes = workspace.document().read(cx).text().to_vec(range);
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    (text.len() <= MOST && !text.contains(['\n', '\r'])).then_some(text)
 }
 
 /// Find… and Replace…: shows the bar of the window, its field of the query with the selected text.
+/// Find stays in what the tab shows — its page too; Replace… shows the text, which it changes.
 pub fn open(workspace: &mut Workspace, replacing: bool, window: &mut Window, cx: &mut Context<Workspace>) {
-    let seed = selected_line(workspace, cx);
+    let seed = selected_line(workspace, window, cx);
+    if replacing {
+        workspace.show_text(cx);
+    }
     let bar = workspace.show_find_bar(window, cx);
     bar.update(cx, |bar, cx| bar.open(replacing, seed, window, cx));
 }
 
-/// Closes the bar of the window: the focus goes back to the text.
+/// Closes the bar of the window: the focus goes back to what the tab shows — its page or its text.
 pub fn close(workspace: &mut Workspace, window: &mut Window, cx: &mut Context<Workspace>) {
     workspace.hide_find_bar(cx);
-    let editor = workspace.editor().focus_handle(cx);
-    window.focus(&editor, cx);
+    workspace.focus_content(window, cx);
 }
 
 /// Toggles an option of the query: the next search takes it.
@@ -485,11 +599,13 @@ fn reason(message: &str) -> String {
 }
 
 /// Find Next and Find Previous: selects the next match of the last query after the selection, or
-/// the one before it, round the ends of the text.
+/// the one before it, round the ends of the text — of the page the tab shows, or of its text.
 pub fn find(workspace: &mut Workspace, backwards: bool, window: &mut Window, cx: &mut Context<Workspace>) {
     let Some(search) = search(workspace, window, cx) else { return };
-    // The match is selected in the text, which shows.
-    workspace.show_text(cx);
+    if workspace.previewing(cx) {
+        find_in_page(workspace, &search, backwards, window, cx);
+        return;
+    }
     let (document, editor) = (workspace.document().clone(), workspace.editor().clone());
     let selection = editor.read(cx).selection();
     let selected = selection.anchor.min(selection.head)..selection.anchor.max(selection.head);
@@ -498,9 +614,9 @@ pub fn find(workspace: &mut Workspace, backwards: bool, window: &mut Window, cx:
         if backwards { search.find_prev(text, selected.clone()) } else { search.find_next(text, selected.clone()) }
     });
     let Some(found) = found else {
-        let about = About { document: document.entity_id(), version: document.read(cx).version(), selection: None };
+        let target = Target::Document { document: document.entity_id(), version: document.read(cx).version() };
         let bar = workspace.show_find_bar(window, cx);
-        bar.update(cx, |bar, cx| bar.tell(Told::NotFound, Some(about), cx));
+        bar.update(cx, |bar, cx| bar.tell(Told::NotFound, Some(About { target, selection: None }), cx));
         return;
     };
     let wrapped = match backwards {
@@ -511,6 +627,56 @@ pub fn find(workspace: &mut Workspace, backwards: bool, window: &mut Window, cx:
     editor.update(cx, |editor, cx| editor.select(Selection { anchor: found.start, head: found.end }, window, cx));
     if let Some(bar) = workspace.find_bar_shown() {
         bar.update(cx, |bar, cx| bar.count(&document, search, found, wrapped, cx));
+    }
+}
+
+/// Finds in the page that the active tab shows: the match is selected and scrolled to in it.
+fn find_in_page(
+    workspace: &mut Workspace,
+    search: &Search,
+    backwards: bool,
+    window: &mut Window,
+    cx: &mut Context<Workspace>,
+) {
+    let Some(page) = workspace.page_of(window, cx) else { return };
+    let selected = page.read(cx).page_selection().unwrap_or(0..0);
+    let found = {
+        let page = page.read(cx);
+        let text = page.page_text().as_bytes();
+        if backwards { search.find_prev(text, selected.clone()) } else { search.find_next(text, selected.clone()) }
+    };
+    let Some(found) = found else {
+        let target = Target::Page { page: page.entity_id(), generation: page.read(cx).page_generation() };
+        let bar = workspace.show_find_bar(window, cx);
+        bar.update(cx, |bar, cx| bar.tell(Told::NotFound, Some(About { target, selection: None }), cx));
+        return;
+    };
+    let wrapped = match backwards {
+        false if found.start < selected.end || found == selected => Some(Wrap::FromTop),
+        true if found.start >= selected.start => Some(Wrap::FromBottom),
+        _ => None,
+    };
+    page.update(cx, |page, cx| page.reveal(found.clone(), cx));
+    if let Some(bar) = workspace.find_bar_shown() {
+        bar.update(cx, |bar, cx| bar.count_page(&page, search.clone(), found, wrapped, cx));
+    }
+}
+
+/// What a search goes through now — the page the tab shows, or its text — and what is selected in
+/// it.
+fn target_and_selection(workspace: &Workspace, cx: &App) -> Option<(Target, Range<usize>)> {
+    if workspace.previewing(cx) {
+        let page = workspace.page(cx)?;
+        let entity = page.entity_id();
+        let page = page.read(cx);
+        let target = Target::Page { page: entity, generation: page.page_generation() };
+        Some((target, page.page_selection().unwrap_or(0..0)))
+    } else {
+        let document = workspace.document();
+        let selection = workspace.editor().read(cx).selection();
+        let selected = selection.anchor.min(selection.head)..selection.anchor.max(selection.head);
+        let target = Target::Document { document: document.entity_id(), version: document.read(cx).version() };
+        Some((target, selected))
     }
 }
 
@@ -557,6 +723,8 @@ pub fn replace_all(workspace: &mut Workspace, window: &mut Window, cx: &mut Cont
         return;
     }
     let Some(search) = search(workspace, window, cx) else { return };
+    // Its matches are replaced in the text: the tab shows it.
+    workspace.show_text(cx);
     let (document, editor) = (workspace.document().clone(), workspace.editor().clone());
     if !workspace.editable(cx) {
         return;
@@ -703,6 +871,22 @@ mod tests {
         assert_eq!(told_text(&Told::Found { index: None, total: None, wrapped: None }).0, "Counting…");
         let invalid = told_text(&Told::Invalid("unclosed group".into()));
         assert_eq!(invalid, ("Invalid expression: unclosed group".to_owned(), true));
+    }
+
+    #[test]
+    fn a_told_count_holds_for_its_own_text_only() {
+        let target = Target::Document { document: EntityId::from(1), version: 2 };
+        let about = About { target: target.clone(), selection: Some(4..6) };
+        assert!(about.holds(&target, &(4..6)));
+        // Another version, another document, another selection: what was told is stale.
+        assert!(!about.holds(&Target::Document { document: EntityId::from(1), version: 3 }, &(4..6)));
+        assert!(!about.holds(&Target::Document { document: EntityId::from(2), version: 2 }, &(4..6)));
+        assert!(!about.holds(&target, &(5..7)));
+        // A page is not a document; its count holds while the text of it stays.
+        assert!(!about.holds(&Target::Page { page: EntityId::from(1), generation: 2 }, &(4..6)));
+        let page = About { target: Target::Page { page: EntityId::from(3), generation: 7 }, selection: None };
+        assert!(page.holds(&Target::Page { page: EntityId::from(3), generation: 7 }, &(0..0)));
+        assert!(!page.holds(&Target::Page { page: EntityId::from(3), generation: 8 }, &(0..0)));
     }
 
     #[test]

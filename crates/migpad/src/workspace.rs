@@ -381,13 +381,30 @@ impl Workspace {
         let index = self.tabs.active_index();
         let Some(tab) = self.tabs.get_mut(index) else { return };
         tab.previewing = !tab.previewing;
-        if tab.previewing {
-            // The bars act on the text, which hides.
-            self.hide_find_bar(cx);
+        let previewing = tab.previewing;
+        // The keyboard stays in the find bar if it was there; otherwise it goes to what shows.
+        let in_bar = self.find_bar_shown().is_some_and(|bar| bar.read(cx).focused_field(window, cx).is_some());
+        if previewing {
+            // The page has no text to replace: the row of the replacement hides, the search stays.
+            if let Some(bar) = self.find_bar_shown() {
+                bar.update(cx, |bar, cx| bar.stop_replacing(cx));
+            }
+            // Go to Line asks a line of the text, which hides.
             self.hide_go_to_bar(cx);
             self.refresh_preview(index, cx);
         }
-        self.focus_content(window, cx);
+        // The count was of what showed before: it is stale in the other mode.
+        if let Some(bar) = self.find_bar_shown() {
+            bar.update(cx, |bar, cx| bar.reset(cx));
+        }
+        if in_bar {
+            // The field of the replacement may have hidden with the keyboard still on it.
+            if let Some(bar) = self.find_bar_shown() {
+                bar.update(cx, |bar, cx| bar.focus_query(window, cx));
+            }
+        } else {
+            self.focus_content(window, cx);
+        }
         refresh_menus(cx);
         cx.notify();
     }
@@ -401,6 +418,21 @@ impl Workspace {
             refresh_menus(cx);
             cx.notify();
         }
+    }
+
+    /// The page of the active tab, if it shows one.
+    pub fn page(&self, cx: &App) -> Option<Entity<MarkdownPreview>> {
+        let tab = self.tabs.active();
+        self.previewing(cx).then(|| tab.preview.clone()).flatten()
+    }
+
+    /// The page of the active tab, if it shows one, made the first time: a search goes through
+    /// the text of what the page draws.
+    pub fn page_of(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<MarkdownPreview>> {
+        if !self.previewing(cx) {
+            return None;
+        }
+        self.preview_of(self.tabs.active_index(), window, cx)
     }
 
     /// The page of the tab at `index`, if it shows one: made, and its text read, the first time.
@@ -438,17 +470,16 @@ impl Workspace {
     }
 
     /// Gives the keyboard to what the active tab shows: its page or its text.
-    fn focus_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn focus_content(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match self.preview_of(self.tabs.active_index(), window, cx) {
             Some(preview) => window.focus(&preview.focus_handle(cx), cx),
             None => window.focus(&self.editor().focus_handle(cx), cx),
         }
     }
 
-    /// Shows the find bar over the text, made the first time; a page shows its text, which the bar
-    /// acts on.
+    /// Shows the find bar over what the tab shows, made the first time: the search goes through
+    /// the text of its page or of its document, whichever shows.
     pub fn show_find_bar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<FindBar> {
-        self.show_text(cx);
         let workspace = cx.weak_entity();
         let bar = self.find_bar.get_or_insert_with(|| cx.new(|cx| FindBar::new(workspace, window, cx))).clone();
         if !self.find_shown {
@@ -1084,9 +1115,12 @@ impl Workspace {
             return;
         }
         self.reveal_tab = true;
-        // The bars act on the text: a page hides them.
+        // Go to Line asks a line of the text, which a page hides; the find bar goes through what
+        // shows — the page too.
         if self.previewing(cx) {
-            self.hide_find_bar(cx);
+            if let Some(bar) = self.find_bar_shown() {
+                bar.update(cx, |bar, cx| bar.stop_replacing(cx));
+            }
             self.hide_go_to_bar(cx);
         }
         self.focus_content(window, cx);
@@ -2932,6 +2966,12 @@ impl Render for Workspace {
             let emphasized = self.find_shown || menu_of == Some(tab.editor.entity_id());
             if tab.editor.read(cx).is_emphasized() != emphasized {
                 tab.editor.update(cx, |editor, cx| editor.set_emphasized(emphasized, cx));
+            }
+            // What the find bar found in the page shows in full color too.
+            if let Some(preview) = &tab.preview
+                && preview.read(cx).is_emphasized() != emphasized
+            {
+                preview.update(cx, |preview, cx| preview.set_emphasized(emphasized, cx));
             }
         }
         let handlers = cx.global::<Registry>().window_handlers();
