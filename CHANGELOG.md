@@ -2,6 +2,12 @@
 
 What changed in each version of MigPad. MigPad follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.5] — 2026-12-04
+
+### Fixes
+
+- Fit a restored window into the working area of its screen ([#46](https://github.com/migpad/migpad/pull/46))
+
 ## [0.1.4] — 2026-11-29
 
 ### Features
