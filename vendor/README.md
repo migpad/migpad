@@ -13,8 +13,9 @@ The Linux platform of GPUI ([gpui-pre](https://crates.io/crates/gpui-pre), a sna
 
 ## gpui-pre-windows 0.3.7
 
-The Windows platform of GPUI, Apache-2.0 (`gpui-pre-windows/LICENSE-APACHE`). The change is in `gpui-pre-windows.patch` and marked `MigPad:` in the code:
+The Windows platform of GPUI, Apache-2.0 (`gpui-pre-windows/LICENSE-APACHE`). The changes are in `gpui-pre-windows.patch` and marked `MigPad:` in the code:
 
 - **The default extension.** The save dialog gets the extension of the suggested name (`txt` for a new document) as its default one, added to a name typed without an extension. Where Explorer hides the extensions of known types, the dialog shows the suggested name without its extension, and without a default one saved the file so. The only type stays All files, with which a name typed with an extension is saved as it is.
+- **The bounds of a restored window.** The bounds whose center is not on the display — after the monitors changed — are fitted into the working area of the display, with the frame of the window taken exactly as Windows draws it, instead of a default window in the middle of the display. The offsets of the frame are kept by side, not as one width and one height split in half, so a restored window no longer shifts down every time.
 
 To update GPUI: copy the new version of each crate from the cargo registry (`~/.cargo/registry/src/*/gpui-pre-linux-VERSION`, and so on) here without `Cargo.lock`, `.cargo-ok` and `Cargo.toml.orig`, apply its patch (`patch -p1 -d vendor/gpui-pre-linux < vendor/gpui-pre-linux.patch`), and drop a change once the published crate has it. If the version here no longer matches the one GPUI asks for, Cargo only warns that the patch was not used and builds the published crate without the changes: the warning must not be ignored.
