@@ -228,10 +228,13 @@ impl WindowsWindowInner {
 
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
+            // MigPad: the minimum size includes the frame of the window on every side.
             minmax_info.ptMinTrackSize.x = min_size.width.scale(scale_factor).as_f32() as i32
-                + boarder_offset.width_offset.get();
+                + boarder_offset.left.get()
+                + boarder_offset.right.get();
             minmax_info.ptMinTrackSize.y = min_size.height.scale(scale_factor).as_f32() as i32
-                + boarder_offset.height_offset.get();
+                + boarder_offset.top.get()
+                + boarder_offset.bottom.get();
         }
         Some(0)
     }

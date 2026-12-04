@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui::{
-    App, AppContext, Bounds, DisplayId, Entity, EntityId, Global, Task, WindowBounds, WindowHandle, WindowId, point,
-    px, size,
+    App, AppContext, Bounds, DisplayId, Entity, EntityId, Global, Pixels, PlatformDisplay, Size, Task, WindowBounds,
+    WindowHandle, WindowId, point, px, size,
 };
 use migpad_core::document::{Document, DocumentId, OpenAs, OpenError, Opened, Recovered, open};
 use migpad_core::encoding::Encoding;
@@ -434,8 +434,67 @@ fn orphans(dir: &Path, known: &HashSet<DocumentId>, cx: &mut App) -> Vec<ForTab>
     tabs
 }
 
-/// Where a window of the session opens: where it was, on its screen if that is still there, or
-/// in the middle of the main screen if that place is off every screen now.
+/// The room the frame of a window takes around its content: the title bar and the borders. GPUI
+/// does not tell how thick it is, and it differs between systems, so it is taken generously.
+#[derive(Clone, Copy)]
+struct Frame {
+    left: Pixels,
+    top: Pixels,
+    right: Pixels,
+    bottom: Pixels,
+}
+
+/// The frame of a window of MigPad: on macOS a window is saved by the corner of its frame, with
+/// the title bar below the content; on Windows and Linux by the corner of its content, with the
+/// title bar above it and a border around it.
+#[cfg(target_os = "macos")]
+const FRAME: Frame = Frame { left: px(0.), top: px(0.), right: px(0.), bottom: px(28.) };
+#[cfg(not(target_os = "macos"))]
+const FRAME: Frame = Frame { left: px(8.), top: px(30.), right: px(8.), bottom: px(8.) };
+
+/// The bounds of a window of the session on the working area of its screen: where it was, if it
+/// fits there whole with its frame; otherwise moved and shrunk so that it does, and never grown.
+fn fit_bounds(bounds: Bounds<Pixels>, area: Bounds<Pixels>, frame: Frame) -> Bounds<Pixels> {
+    let inside = bounds.origin.x >= area.origin.x + frame.left
+        && bounds.origin.y >= area.origin.y + frame.top
+        && bounds.right() <= area.right() - frame.right
+        && bounds.bottom() <= area.bottom() - frame.bottom;
+    if inside {
+        return bounds;
+    }
+    let width = bounds.size.width.min((area.size.width - frame.left - frame.right).max(px(1.)));
+    let height = bounds.size.height.min((area.size.height - frame.top - frame.bottom).max(px(1.)));
+    let x = bounds.origin.x.max(area.origin.x + frame.left).min(area.right() - frame.right - width);
+    let y = bounds.origin.y.max(area.origin.y + frame.top).min(area.bottom() - frame.bottom - height);
+    Bounds::new(point(x, y), size(width, height))
+}
+
+/// The bounds of a window in the middle of the working area of a screen, with room for the frame
+/// and never bigger than the working area.
+fn center_bounds(content: Size<Pixels>, area: Bounds<Pixels>, frame: Frame) -> Bounds<Pixels> {
+    let room = size(
+        (area.size.width - frame.left - frame.right).max(px(1.)),
+        (area.size.height - frame.top - frame.bottom).max(px(1.)),
+    );
+    let content = size(content.width.min(room.width), content.height.min(room.height));
+    let origin = point(
+        area.origin.x + frame.left + (room.width - content.width) * 0.5,
+        area.origin.y + frame.top + (room.height - content.height) * 0.5,
+    );
+    Bounds::new(origin, content)
+}
+
+/// Whether the title bar of a window saved at `bounds` is on the screen: the place may be counted
+/// from the corner of the screen or from its own corner, as on macOS, where every screen's bounds
+/// start at (0,0).
+fn title_on_screen(bounds: Bounds<Pixels>, screen: &dyn PlatformDisplay) -> bool {
+    let screen = screen.bounds();
+    let title = Bounds::new(bounds.origin, size(bounds.size.width.min(px(200.)), px(30.)));
+    title.intersects(&Bounds::new(point(px(0.), px(0.)), screen.size)) || title.intersects(&screen)
+}
+
+/// Where a window of the session opens: where it was, fitted into the working area of its screen
+/// if that is still there, or in the middle of the main screen if that screen is gone.
 fn window_bounds(window: &WindowState, cx: &App) -> (WindowBounds, Option<DisplayId>) {
     let rect = window.bounds;
     let bounds =
@@ -444,14 +503,19 @@ fn window_bounds(window: &WindowState, cx: &App) -> (WindowBounds, Option<Displa
         cx.displays().into_iter().find(|display| display.uuid().is_ok_and(|id| id.to_string() == *uuid))
     });
     let screen = display.clone().or_else(|| cx.primary_display());
-    // The title bar on the screen, the place counted from the corner of the screen or not.
-    let visible = screen.is_some_and(|screen| {
-        let screen = screen.bounds();
-        let title = Bounds::new(bounds.origin, size(bounds.size.width.min(px(200.)), px(30.)));
-        title.intersects(&Bounds::new(point(px(0.), px(0.)), screen.size)) || title.intersects(&screen)
-    });
-    let display_id = display.map(|display| display.id());
-    let bounds = if visible { bounds } else { Bounds::centered(display_id, bounds.size, cx) };
+    let display_id = display.as_ref().map(|display| display.id());
+    let bounds = match &screen {
+        // On its screen again: a normal window in the working area, whole; the place a maximized
+        // or full-screen one goes back to, where it is seen.
+        Some(screen) if display.is_some() => match window.mode {
+            WindowMode::Normal => fit_bounds(bounds, screen.visible_bounds(), FRAME),
+            WindowMode::Maximized | WindowMode::FullScreen if title_on_screen(bounds, &**screen) => bounds,
+            WindowMode::Maximized | WindowMode::FullScreen => Bounds::centered(display_id, bounds.size, cx),
+        },
+        // Its screen is gone: the middle of the main screen, whole.
+        Some(screen) => center_bounds(bounds.size, screen.visible_bounds(), FRAME),
+        None => bounds,
+    };
     let bounds = match window.mode {
         WindowMode::Normal => WindowBounds::Windowed(bounds),
         WindowMode::Maximized => WindowBounds::Maximized(bounds),
@@ -477,4 +541,91 @@ pub fn place(window: &gpui::Window, cx: &App) -> (Rect, WindowMode, Option<Strin
     };
     let display = window.display(cx).and_then(|display| display.uuid().ok()).map(|uuid| uuid.to_string());
     (rect, mode, display)
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::{Bounds, Pixels, point, px, size};
+
+    use super::{Frame, center_bounds, fit_bounds};
+
+    /// The frame on every side, as the first version of the fitting took it.
+    fn frame(all: f32) -> Frame {
+        Frame { left: px(all), top: px(all), right: px(all), bottom: px(all) }
+    }
+
+    /// The frame of a window of Windows: the title bar above, the border around.
+    fn windows() -> Frame {
+        Frame { left: px(8.), top: px(30.), right: px(8.), bottom: px(8.) }
+    }
+
+    /// The frame of a window of macOS: the saved corner is the frame's, the title bar below.
+    fn macos() -> Frame {
+        Frame { left: px(0.), top: px(0.), right: px(0.), bottom: px(28.) }
+    }
+
+    fn bounds(x: f32, y: f32, width: f32, height: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(width), px(height)))
+    }
+
+    fn check(bounds: Bounds<Pixels>, x: f32, y: f32, width: f32, height: f32) {
+        assert_eq!(bounds.origin, point(px(x), px(y)));
+        assert_eq!(bounds.size, size(px(width), px(height)));
+    }
+
+    #[test]
+    fn a_window_that_fits_stays_where_it_was() {
+        let area = bounds(0., 0., 1440., 900.);
+        check(fit_bounds(bounds(100., 80., 800., 600.), area, frame(30.)), 100., 80., 800., 600.);
+        check(fit_bounds(bounds(8., 30., 800., 600.), area, windows()), 8., 30., 800., 600.);
+    }
+
+    #[test]
+    fn a_window_bigger_than_the_screen_is_made_smaller() {
+        let area = bounds(0., 0., 1440., 900.);
+        check(fit_bounds(bounds(0., 0., 2000., 1200.), area, frame(30.)), 30., 30., 1380., 840.);
+    }
+
+    #[test]
+    fn a_window_off_the_left_and_top_comes_back() {
+        let area = bounds(0., 0., 1440., 900.);
+        check(fit_bounds(bounds(-100., -50., 800., 600.), area, frame(30.)), 30., 30., 800., 600.);
+        check(fit_bounds(bounds(0., 0., 800., 600.), area, windows()), 8., 30., 800., 600.);
+    }
+
+    #[test]
+    fn a_window_off_the_right_and_bottom_comes_back() {
+        let area = bounds(0., 0., 1440., 900.);
+        check(fit_bounds(bounds(1000., 600., 800., 600.), area, frame(30.)), 610., 270., 800., 600.);
+    }
+
+    #[test]
+    fn a_zoomed_window_stays_where_it_was() {
+        // A zoomed window of macOS fills the working area: its frame ends where the area ends.
+        let area = bounds(0., 25., 1440., 875.);
+        check(fit_bounds(bounds(0., 25., 1440., 847.), area, macos()), 0., 25., 1440., 847.);
+    }
+
+    #[test]
+    fn a_title_bar_below_the_screen_comes_back() {
+        // On macOS the saved corner is that of the frame and the title bar goes below the content:
+        // the content ends at 892, the window at 920, and the working area at 900.
+        let area = bounds(0., 25., 1440., 875.);
+        check(fit_bounds(bounds(100., 700., 800., 192.), area, macos()), 100., 680., 800., 192.);
+    }
+
+    #[test]
+    fn without_its_screen_a_window_is_centered() {
+        let area = bounds(0., 0., 1440., 900.);
+        check(center_bounds(size(px(2000.), px(1200.)), area, frame(30.)), 30., 30., 1380., 840.);
+        check(center_bounds(size(px(800.), px(600.)), area, frame(30.)), 320., 150., 800., 600.);
+        // The frame is what is centered: the title bar below the content on macOS.
+        check(center_bounds(size(px(800.), px(600.)), area, macos()), 320., 136., 800., 600.);
+    }
+
+    #[test]
+    fn a_screen_left_of_the_main_one() {
+        let area = bounds(-1920., 0., 1920., 1080.);
+        check(fit_bounds(bounds(-2000., -50., 800., 600.), area, frame(30.)), -1890., 30., 800., 600.);
+    }
 }

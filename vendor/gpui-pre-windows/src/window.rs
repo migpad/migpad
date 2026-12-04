@@ -1375,10 +1375,15 @@ struct AccentPolicy {
 
 type Color = (u8, u8, u8, u8);
 
+/// MigPad: the frame of the window around its client area, measured on every side. Windows draws
+/// a title bar above the client area and a border below it, so one width and one height cannot
+/// describe the frame.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct WindowBorderOffset {
-    pub(crate) width_offset: Cell<i32>,
-    pub(crate) height_offset: Cell<i32>,
+    pub(crate) left: Cell<i32>,
+    pub(crate) top: Cell<i32>,
+    pub(crate) right: Cell<i32>,
+    pub(crate) bottom: Cell<i32>,
 }
 
 impl WindowBorderOffset {
@@ -1393,10 +1398,15 @@ impl WindowBorderOffset {
             GetClientRect(hwnd, &mut rect)?;
             rect
         };
-        self.width_offset
-            .set((window_rect.right - window_rect.left) - (client_rect.right - client_rect.left));
-        self.height_offset
-            .set((window_rect.bottom - window_rect.top) - (client_rect.bottom - client_rect.top));
+        // MigPad: the client area on the screen tells every side of the frame apart.
+        let mut client_origin = POINT { x: 0, y: 0 };
+        unsafe { ClientToScreen(hwnd, &mut client_origin).ok()? };
+        self.left.set(client_origin.x - window_rect.left);
+        self.top.set(client_origin.y - window_rect.top);
+        self.right
+            .set(window_rect.right - (client_origin.x + (client_rect.right - client_rect.left)));
+        self.bottom
+            .set(window_rect.bottom - (client_origin.y + (client_rect.bottom - client_rect.top)));
         Ok(())
     }
 }
@@ -1534,14 +1544,11 @@ fn calculate_window_rect(bounds: Bounds<DevicePixels>, border_offset: &WindowBor
         right: bounds.right().0,
         bottom: bounds.bottom().0,
     };
-    let left_offset = border_offset.width_offset.get() / 2;
-    let top_offset = border_offset.height_offset.get() / 2;
-    let right_offset = border_offset.width_offset.get() - left_offset;
-    let bottom_offset = border_offset.height_offset.get() - top_offset;
-    rect.left -= left_offset;
-    rect.top -= top_offset;
-    rect.right += right_offset;
-    rect.bottom += bottom_offset;
+    // MigPad: the frame goes around the client area exactly as Windows draws it, a side at a time.
+    rect.left -= border_offset.left.get();
+    rect.top -= border_offset.top.get();
+    rect.right += border_offset.right.get();
+    rect.bottom += border_offset.bottom.get();
     rect
 }
 
@@ -1550,19 +1557,44 @@ fn calculate_client_rect(
     border_offset: &WindowBorderOffset,
     scale_factor: f32,
 ) -> Bounds<Pixels> {
-    let left_offset = border_offset.width_offset.get() / 2;
-    let top_offset = border_offset.height_offset.get() / 2;
-    let right_offset = border_offset.width_offset.get() - left_offset;
-    let bottom_offset = border_offset.height_offset.get() - top_offset;
-    let left = rect.left + left_offset;
-    let top = rect.top + top_offset;
-    let right = rect.right - right_offset;
-    let bottom = rect.bottom - bottom_offset;
+    // MigPad: the frame is taken away from every side, the reverse of `calculate_window_rect`.
+    let left = rect.left + border_offset.left.get();
+    let top = rect.top + border_offset.top.get();
+    let right = rect.right - border_offset.right.get();
+    let bottom = rect.bottom - border_offset.bottom.get();
     let physical_size = size(DevicePixels(right - left), DevicePixels(bottom - top));
     Bounds {
         origin: logical_point(left as f32, top as f32, scale_factor),
         size: physical_size.to_pixels(scale_factor),
     }
+}
+
+/// MigPad: the bounds of a window whose center is not on the display — after the monitors changed
+/// — are fitted into the working area of the display, with the frame of the window exactly as
+/// Windows draws it, instead of a default window in the middle of the display.
+fn fit_window_bounds(
+    bounds: Bounds<Pixels>,
+    area: Bounds<Pixels>,
+    border_offset: &WindowBorderOffset,
+    scale_factor: f32,
+) -> Bounds<Pixels> {
+    let logical = |offset: i32| offset as f32 / scale_factor;
+    let (left, top, right, bottom) = (
+        logical(border_offset.left.get()),
+        logical(border_offset.top.get()),
+        logical(border_offset.right.get()),
+        logical(border_offset.bottom.get()),
+    );
+    let room = size(
+        (area.size.width - px(left + right)).max(px(1.)),
+        (area.size.height - px(top + bottom)).max(px(1.)),
+    );
+    let size = size(bounds.size.width.min(room.width), bounds.size.height.min(room.height));
+    let origin = point(
+        bounds.origin.x.max(area.origin.x + px(left)).min(area.right() - px(right) - size.width),
+        bounds.origin.y.max(area.origin.y + px(top)).min(area.bottom() - px(bottom) - size.height),
+    );
+    Bounds::new(origin, size)
 }
 
 fn retrieve_window_placement(
@@ -1580,7 +1612,14 @@ fn retrieve_window_placement(
     let bounds = if display.check_given_bounds(initial_bounds) {
         initial_bounds
     } else {
-        display.default_bounds()
+        // MigPad: instead of a default window in the middle of the display, the requested bounds
+        // are fitted into the working area of the display, with the frame of the window included.
+        fit_window_bounds(
+            initial_bounds,
+            display.visible_bounds(),
+            border_offset,
+            display.scale_factor(),
+        )
     };
     // `bounds` is expressed in logical pixels for `display`, so it must be converted
     // to device pixels using that display's own scale factor. The window's current
