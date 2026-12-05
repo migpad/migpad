@@ -54,7 +54,7 @@ pub fn run(
         // The name of the document: the file of the PDF on Linux, the job of Windows.
         let _ = &title;
         #[cfg(target_os = "macos")]
-        let outcome = macos::print(layout, source, style, document, &workspace, cx).await;
+        let outcome = macos::print(layout, source, style, title.clone(), document, &workspace, cx).await;
         #[cfg(target_os = "windows")]
         let outcome = windows::print(layout, source, style, title, cancel, document, &workspace, cx).await;
         #[cfg(target_os = "linux")]
@@ -94,10 +94,8 @@ mod macos {
     use objc2::rc::Retained;
     use objc2::runtime::NSObject;
     use objc2::{AnyThread as _, DefinedClass as _, MainThreadMarker, MainThreadOnly, define_class, msg_send, sel};
-    use objc2_app_kit::{
-        NSBitmapImageRep, NSDeviceRGBColorSpace, NSPaperOrientation, NSPrintInfo, NSPrintOperation, NSView,
-    };
-    use objc2_foundation::{NSInteger, NSPoint, NSRange, NSRect, NSSize};
+    use objc2_app_kit::{NSBitmapImageRep, NSDeviceRGBColorSpace, NSPrintInfo, NSPrintOperation, NSView};
+    use objc2_foundation::{NSInteger, NSPoint, NSRange, NSRect, NSSize, NSString};
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use tiny_skia::Pixmap;
 
@@ -174,12 +172,9 @@ mod macos {
     /// The paper and the margins of `info`, as the pages are laid out: the paper turned as its
     /// orientation says, and what the printer puts ink on.
     fn setup_of(info: &NSPrintInfo) -> PageSetup {
+        // The paper as the panel has it: its width and height already follow the orientation.
         let paper = info.paperSize();
-        let (width, height) = if info.orientation() == NSPaperOrientation::Landscape {
-            (paper.height, paper.width)
-        } else {
-            (paper.width, paper.height)
-        };
+        let (width, height) = (paper.width, paper.height);
         let bounds = info.imageablePageBounds();
         let left = bounds.origin.x.max(0.0);
         let bottom = bounds.origin.y.max(0.0);
@@ -273,13 +268,14 @@ mod macos {
         layout: PrintLayout,
         source: Source,
         style: PrintStyle,
+        title: String,
         document: EntityId,
         workspace: &WeakEntity<Workspace>,
         cx: &mut AsyncWindowContext,
     ) -> Outcome {
         let state = State { source, style, setup: PageSetup::a4().fit(), layout };
         let done = std::rc::Rc::new(RefCell::new((None, None)));
-        let started = cx.update(|window, _| start(state, done.clone(), window));
+        let started = cx.update(|window, _| start(state, &title, done.clone(), window));
         let Ok(Ok(id)) = started else {
             return Outcome::Failed(notices::print_failed("the print panel did not open"));
         };
@@ -304,6 +300,7 @@ mod macos {
     /// Shows the print panel of the system over `window`, and starts the operation.
     fn start(
         state: State,
+        title: &str,
         done: std::rc::Rc<RefCell<(Option<bool>, Option<Waker>)>>,
         window: &Window,
     ) -> Result<usize, ()> {
@@ -321,6 +318,7 @@ mod macos {
         let view: Retained<PrintView> = unsafe { msg_send![super(view), initWithFrame: frame] };
         let info = NSPrintInfo::sharedPrintInfo();
         let operation = NSPrintOperation::printOperationWithView_printInfo(&view, &info);
+        operation.setJobTitle(Some(&NSString::from_str(title)));
         operation.setShowsPrintPanel(true);
         operation.setShowsProgressPanel(true);
         let delegate = PrintDelegate::new(mtm, done);
@@ -379,41 +377,71 @@ mod linux {
         }
     }
 
-    /// Writes the pages to `<temp>/migpad/<name>.pdf`, which is written over each time.
+    /// Writes the pages to `<temp>/migpad/<name>.pdf`, which is written over each time. The file
+    /// is made beside its name and moved there when it is whole: another window may be printing
+    /// a document of the same name.
     fn write(layout: &mut PrintLayout, title: &str) -> Result<PathBuf, String> {
         let folder = std::env::temp_dir().join("migpad");
         std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
         let path = folder.join(format!("{}.pdf", file_name(title)));
-        let file = std::fs::File::create(&path).map_err(|error| error.to_string())?;
+        let beside = folder.join(format!(".{}.{}.pdf", file_name(title), std::process::id()));
+        let file = std::fs::File::create(&beside).map_err(|error| error.to_string())?;
         let mut out = std::io::BufWriter::new(file);
-        layout.write_pdf(&mut out, title).map_err(|error| error.to_string())?;
-        out.flush().map_err(|error| error.to_string())?;
+        let written = layout.write_pdf(&mut out, title).and_then(|()| out.flush());
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&beside);
+            return Err(error.to_string());
+        }
+        std::fs::rename(&beside, &path).map_err(|error| error.to_string())?;
         Ok(path)
     }
 
     /// The name of a file from the title of a document: letters, digits and a few signs, the rest
-    /// as `_`, and "document" where nothing is left.
+    /// as `_`, no longer than fits a file of the system, and "document" where nothing is left.
     fn file_name(title: &str) -> String {
         let name: String = title
             .chars()
             .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.') { c } else { '_' })
+            .take(120)
             .collect();
         let name = name.trim().trim_matches('.').to_owned();
         if name.is_empty() { "document".to_owned() } else { name }
     }
 
-    /// Opens the PDF in the program of PDFs of the system; tells whether the program was started.
-    /// The viewer is waited for in its own thread: a viewer that stays open would hold the notice
-    /// of printing, and one that ends leaves nothing to wait for.
+    /// Opens the PDF in the program of PDFs of the system; tells whether it did. One that fails at
+    /// once — there is no program for PDFs — is told by its end; one that stays open is left to
+    /// its viewer, which would hold the notice of printing otherwise.
     fn open(path: &Path) -> bool {
-        match Command::new("xdg-open").arg(path).spawn() {
-            Ok(mut child) => {
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                true
+        let Ok(mut child) = Command::new("xdg-open").arg(path).spawn() else { return false };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => return status.success(),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                Ok(None) => {
+                    std::thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return true;
+                }
+                Err(_) => return true,
             }
-            Err(_) => false,
+        }
+    }
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_name_of_a_pdf_fits_and_has_no_unfit_characters() {
+            assert_eq!(file_name("План: печать?"), "План_ печать_");
+            assert_eq!(file_name("..."), "document");
+            assert_eq!(file_name(""), "document");
+            assert_eq!(file_name("план.txt"), "план.txt");
+            let long = "я".repeat(400);
+            assert_eq!(file_name(&long).chars().count(), 120);
         }
     }
 }
@@ -563,9 +591,8 @@ mod windows {
         // SAFETY: the dialog is filled in, with a page range that lives until it closes.
         let result = unsafe { PrintDlgExW(&mut dialog) };
         if result < 0 {
-            let reason = std::io::Error::last_os_error().to_string();
             free(dialog.hDC, dialog.hDevMode, dialog.hDevNames);
-            return Err(Ended::Failed(reason));
+            return Err(Ended::Failed(format!("the print dialog failed (0x{:08X})", result as u32)));
         }
         if dialog.dwResultAction != PD_RESULT_PRINT || dialog.hDC.is_null() {
             free(dialog.hDC, dialog.hDevMode, dialog.hDevNames);
@@ -651,7 +678,7 @@ mod windows {
                     DIB_RGB_COLORS,
                     SRCCOPY,
                 );
-                if written == 0 {
+                if written <= 0 {
                     AbortDoc(hdc);
                     return Ended::Failed(last_error());
                 }

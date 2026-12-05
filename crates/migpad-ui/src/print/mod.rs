@@ -13,8 +13,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cosmic_text::{
-    Attrs, Buffer, Family, FontSystem, LayoutRun, Metrics, Shaping, Style as FontStyle, SwashCache, SwashContent,
-    SwashImage, UnderlineStyle, Weight, Wrap,
+    Attrs, Buffer, Family, FontSystem, Metrics, Shaping, Style as FontStyle, SwashCache, SwashContent, SwashImage,
+    UnderlineStyle, Weight, Wrap,
 };
 use migpad_core::markdown as md;
 use migpad_editor::system_font;
@@ -246,14 +246,17 @@ impl PrintLayout {
         let mut pixmap = Pixmap::new(raster, height)?;
         pixmap.fill(tiny_skia::Color::WHITE);
         let mut renderer = Renderer {
-            pixmap: &mut pixmap,
-            fonts: &mut self.fonts,
-            swash: &mut self.swash,
+            painter: Painter {
+                pixmap: &mut pixmap,
+                fonts: &mut self.fonts,
+                swash: &mut self.swash,
+                left: self.setup.content_left(),
+                top: self.setup.content_top(),
+            },
             paras: &self.paras,
             tables: &self.tables,
             style: &self.style,
-            left: self.setup.content_left(),
-            top: self.setup.content_top(),
+            buffers: std::collections::HashMap::new(),
         };
         for piece in &pieces {
             renderer.piece(piece);
@@ -275,20 +278,11 @@ impl PrintLayout {
         let para = Para::plain(text, FontRole::Prose, FOOTER_SIZE, FOOTER_SIZE * 1.3, LIGHT.text_muted);
         let buffer = shape(&para, &self.style, &mut self.fonts);
         let (width, height) = self.setup.page_px();
-        let Some(run) = buffer.layout_runs().next() else { return };
-        let x = (width - run.line_w) / 2.0;
+        let Some(line) = LineData::of(&buffer, 0) else { return };
+        let x = (width - line.line_w) / 2.0;
         let baseline = height - FOOTER_DEPTH * PX;
-        let mut renderer = Renderer {
-            pixmap,
-            fonts: &mut self.fonts,
-            swash: &mut self.swash,
-            paras: std::slice::from_ref(&para),
-            tables: &[],
-            style: &self.style,
-            left: 0.0,
-            top: 0.0,
-        };
-        renderer.run(&para, &run, x, baseline - run.line_y);
+        let mut painter = Painter { pixmap, fonts: &mut self.fonts, swash: &mut self.swash, left: 0.0, top: 0.0 };
+        painter.run(&para, &line, x, baseline - line.line_y);
     }
 
     /// The pages as a PDF, drawn one at a time: for the programs of Linux.
@@ -360,11 +354,14 @@ fn split_lines(text: &str) -> Vec<&str> {
 /// `text` without the characters no page draws: those of control, but a tab, which takes room,
 /// and the joiners and selectors of variants, which take none.
 fn visible(text: &str) -> String {
+    // What no page draws: control characters, but a tab; the soft hyphen, the zero-width space,
+    // the marks of writing directions and the tags. Joiners and selectors of variants stay: they
+    // make the emoji they are in.
     text.chars()
         .filter(|c| {
             *c == '\t'
                 || (!c.is_control()
-                    && !matches!(c, '\u{00AD}' | '\u{200B}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FE00}'..='\u{FE0F}'))
+                    && !matches!(c, '\u{00AD}' | '\u{200B}' | '\u{200E}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{E0000}'..='\u{E0FFF}'))
         })
         .collect()
 }
@@ -502,6 +499,23 @@ struct Page {
 /// The room of the pieces of a document on pages of the height `height`: a heading moves with
 /// what it heads, a row of a table brings the header of the table to the top of its page.
 fn paginate(pieces: Vec<Piece>, height: f32) -> Vec<Page> {
+    // What a heading needs with what follows it, by the piece: the headings of a chain after it,
+    // and the first block that is not a heading — laid out in a pass, not a walk for each piece.
+    let mut headings = vec![0.0f32; pieces.len() + 1];
+    let mut plain = vec![0.0f32; pieces.len() + 1];
+    for at in (0..pieces.len()).rev() {
+        let piece = &pieces[at];
+        if piece.keep {
+            headings[at] = headings[at + 1] + piece.height;
+            plain[at] = plain[at + 1];
+        } else if piece.is_space() {
+            headings[at] = headings[at + 1];
+            plain[at] = plain[at + 1];
+        } else {
+            headings[at] = 0.0;
+            plain[at] = piece.height;
+        }
+    }
     let mut pages = Vec::new();
     let mut page = Page::default();
     let mut y = 0.0;
@@ -524,22 +538,15 @@ fn paginate(pieces: Vec<Piece>, height: f32) -> Vec<Page> {
             headers.insert(table, piece.clone());
         }
         // A heading or a marker of a list stays with what follows it — and a heading after it
-        // with what follows that.
-        let needed = piece.height
-            + pieces[index + 1..]
-                .iter()
-                .filter(|piece| !piece.is_space())
-                .take_while(|piece| piece.keep)
-                .map(|piece| piece.height)
-                .sum::<f32>()
-            + pieces[index + 1..]
-                .iter()
-                .find(|piece| !piece.is_space() && !piece.keep)
-                .map_or(0.0, |piece| piece.height);
-        let keeps = piece.keep && y > 0.0 && y + needed > height;
+        // with what follows that. What cannot fit on a page of its own stays where it is.
+        let needed = piece.height + headings[index + 1] + plain[index + 1];
+        let keeps = piece.keep && y > 0.0 && y + needed > height && needed <= height;
         let fits = y + piece.height <= height;
         if !fits || keeps {
-            pages.push(std::mem::take(&mut page));
+            // A piece that cannot fit even on a page of its own does not make an empty one.
+            if !page.pieces.is_empty() {
+                pages.push(std::mem::take(&mut page));
+            }
             y = 0.0;
             // A row of a table goes on under the header of its table, on every page.
             if let PieceKind::TableRow { table, row } = piece.kind
@@ -554,7 +561,9 @@ fn paginate(pieces: Vec<Piece>, height: f32) -> Vec<Page> {
         y += piece.height;
         index += 1;
     }
-    pages.push(page);
+    if !page.pieces.is_empty() || pages.is_empty() {
+        pages.push(page);
+    }
     pages
 }
 
@@ -583,7 +592,7 @@ fn shape(para: &Para, style: &PrintStyle, fonts: &mut FontSystem) -> Buffer {
         .filter(|(_, span)| span.range.start < span.range.end && span.range.end <= para.text.len())
         .map(|(index, span)| {
             let mut attrs = Attrs::new()
-                .family(if span.code { mono } else { prose })
+                .family(if span.code || para.font == FontRole::Mono { mono } else { prose })
                 .color(rgb(if span.link { LIGHT.accent } else { para.color }))
                 .metadata(index);
             if span.strong {
@@ -643,41 +652,42 @@ fn emit_lines(
 
 // ---------- drawing ----------
 
-/// What draws the pieces of a page onto its pixels.
-struct Renderer<'a> {
+/// A line of text as it is drawn: its glyphs and their places, and the decorations over them,
+/// taken out of a shaped paragraph, which a page shapes once however many of its lines show.
+struct LineData {
+    glyphs: Vec<cosmic_text::LayoutGlyph>,
+    decorations: Vec<cosmic_text::DecorationSpan>,
+    line_y: f32,
+    line_top: f32,
+    line_height: f32,
+    line_w: f32,
+}
+
+impl LineData {
+    fn of(buffer: &Buffer, line: usize) -> Option<LineData> {
+        let run = buffer.layout_runs().nth(line)?;
+        Some(LineData {
+            glyphs: run.glyphs.to_vec(),
+            decorations: run.decorations.to_vec(),
+            line_y: run.line_y,
+            line_top: run.line_top,
+            line_height: run.line_height,
+            line_w: run.line_w,
+        })
+    }
+}
+
+/// What paints the pixels of a page: glyphs, rectangles, images, in the fonts of the system.
+struct Painter<'a> {
     pixmap: &'a mut Pixmap,
     fonts: &'a mut FontSystem,
     swash: &'a mut SwashCache,
-    paras: &'a [Para],
-    tables: &'a [Table],
-    style: &'a PrintStyle,
     /// Where the text starts on the page, in the pixels of the layout, from the top left.
     left: f32,
     top: f32,
 }
 
-impl Renderer<'_> {
-    fn piece(&mut self, piece: &Placed) {
-        match &piece.kind {
-            PieceKind::Space | PieceKind::Blank => {}
-            PieceKind::Line { para, line, x, background } => {
-                if let Some((x, width, color)) = *background {
-                    self.rect(x, piece.y, width, piece.height, color);
-                }
-                let para = &self.paras[*para];
-                let buffer = shape(para, self.style, self.fonts);
-                let Some(run) = buffer.layout_runs().nth(*line) else { return };
-                // The run keeps where its line is in the paragraph: the piece tells where that is.
-                self.run(para, &run, *x, piece.y - run.line_top);
-            }
-            PieceKind::Rect { x, y, width, height, color } => self.rect(*x, piece.y + *y, *width, *height, *color),
-            PieceKind::Picture { x, width, height, source } => {
-                self.picture(*x, piece.y, *width, *height, source);
-            }
-            PieceKind::TableRow { table, row } => self.table_row(*table, *row, piece.y),
-        }
-    }
-
+impl Painter<'_> {
     /// The rectangle `(x, y, width, height)` from the top left of the text, in the pixels of the
     /// page.
     fn rect(&mut self, x: f32, y: f32, width: f32, height: f32, color: u32) {
@@ -691,13 +701,13 @@ impl Renderer<'_> {
         self.pixmap.fill_rect(rect, &paint, Transform::identity(), None);
     }
 
-    /// The line of `run`, at `x` from the left of the text and `y` from its top.
-    fn run(&mut self, para: &Para, run: &LayoutRun, x: f32, y: f32) {
+    /// The line `line` of `para`, at `x` from the left of the text and `y` from its top.
+    fn run(&mut self, para: &Para, line: &LineData, x: f32, y: f32) {
         // Code in the text has a background of its own, behind its glyphs.
         if para.spans.iter().any(|span| span.code) {
             let mut start: Option<f32> = None;
             let mut end = 0.0;
-            for glyph in run.glyphs {
+            for glyph in &line.glyphs {
                 let code = para.style_at(glyph.metadata).code;
                 let (left, right) = (glyph.x, glyph.x + glyph.w);
                 match (code, start) {
@@ -707,33 +717,33 @@ impl Renderer<'_> {
                     }
                     (true, Some(_)) => end = end.max(right),
                     (false, Some(from)) => {
-                        self.rect(from + x, y + run.line_top, end - from, run.line_height, LIGHT.editor.gutter);
+                        self.rect(from + x, y + line.line_top, end - from, line.line_height, LIGHT.editor.gutter);
                         start = None;
                     }
                     (false, None) => {}
                 }
             }
             if let Some(from) = start {
-                self.rect(from + x, y + run.line_top, end - from, run.line_height, LIGHT.editor.gutter);
+                self.rect(from + x, y + line.line_top, end - from, line.line_height, LIGHT.editor.gutter);
             }
         }
         // The mark of a quote, from the top of its line to its bottom.
         if let Some(quote) = para.quote {
-            self.rect(quote, y + run.line_top, 3.0, run.line_height, LIGHT.border);
+            self.rect(quote, y + line.line_top, 3.0, line.line_height, LIGHT.border);
         }
         let origin_x = (self.left + x) * RASTER;
         let origin_y = (self.top + y) * RASTER;
-        for glyph in run.glyphs {
+        for glyph in &line.glyphs {
             let color = if para.style_at(glyph.metadata).link { LIGHT.accent } else { para.color };
-            let physical = glyph.physical((origin_x, origin_y + run.line_y * RASTER), RASTER);
+            let physical = glyph.physical((origin_x, origin_y + line.line_y * RASTER), RASTER);
             let Some(image) = self.swash.get_image(self.fonts, physical.cache_key) else { continue };
             let image = image.clone();
             let at = (physical.x + image.placement.left, physical.y - image.placement.top);
             self.glyph(at, &image, color);
         }
         // Underlines and strikethroughs of the line.
-        for span in run.decorations {
-            let glyphs = &run.glyphs[span.glyph_range.clone()];
+        for span in &line.decorations {
+            let glyphs = &line.glyphs[span.glyph_range.clone()];
             if glyphs.is_empty() {
                 continue;
             }
@@ -744,11 +754,11 @@ impl Renderer<'_> {
             let size = span.font_size;
             let thickness = |thickness: f32| (thickness * size).max(1.0);
             if data.text_decoration.underline != UnderlineStyle::None {
-                let y = y + run.line_y - data.underline_metrics.offset * size;
+                let y = y + line.line_y - data.underline_metrics.offset * size;
                 self.rect(first + x, y, last - first, thickness(data.underline_metrics.thickness), color);
             }
             if data.text_decoration.strikethrough {
-                let y = y + run.line_y - data.strikethrough_metrics.offset * size;
+                let y = y + line.line_y - data.strikethrough_metrics.offset * size;
                 self.rect(first + x, y, last - first, thickness(data.strikethrough_metrics.thickness), color);
             }
         }
@@ -799,13 +809,12 @@ impl Renderer<'_> {
     }
 
     /// An image or a diagram, from `(x, y)` from the top left of the text, `width` and `height` of
-    /// the layout: its pixels at the scale of the page.
+    /// the layout: it fills that room, in the pixels of the page.
     fn picture(&mut self, x: f32, y: f32, width: f32, height: f32, source: &PictureSource) {
         if width <= 0.0 || height <= 0.0 {
             return;
         }
         let (x, y) = ((self.left + x) * RASTER, (self.top + y) * RASTER);
-        let at = Transform::from_translate(x, y);
         let svg = |tree: &usvg::Tree| {
             let size = tree.size();
             (size.width() > 0.0 && size.height() > 0.0)
@@ -815,7 +824,8 @@ impl Renderer<'_> {
             PictureSource::Svg(text) => {
                 let Ok(tree) = usvg::Tree::from_str(text, &svg_options()) else { return };
                 if let Some(scale) = svg(&tree) {
-                    resvg::render(&tree, at.pre_concat(scale), &mut self.pixmap.as_mut());
+                    let at = Transform::from_translate(x, y).pre_concat(scale);
+                    resvg::render(&tree, at, &mut self.pixmap.as_mut());
                 }
             }
             PictureSource::File(path) => {
@@ -823,14 +833,15 @@ impl Renderer<'_> {
                 if picture_kind(&bytes) == PictureKind::Svg {
                     let Ok(tree) = usvg::Tree::from_data(&bytes, &svg_options()) else { return };
                     if let Some(scale) = svg(&tree) {
-                        resvg::render(&tree, at.pre_concat(scale), &mut self.pixmap.as_mut());
+                        let at = Transform::from_translate(x, y).pre_concat(scale);
+                        resvg::render(&tree, at, &mut self.pixmap.as_mut());
                     }
                     return;
                 }
                 let Ok(image) = image::load_from_memory(&bytes) else { return };
                 let rgba = image.to_rgba8();
-                let (width, height) = rgba.dimensions();
-                let Some(mut pixmap) = Pixmap::new(width, height) else { return };
+                let (pixels, lines) = rgba.dimensions();
+                let Some(mut pixmap) = Pixmap::new(pixels, lines) else { return };
                 // The colors as tiny-skia keeps them: premultiplied by the alpha.
                 for (pixel, to) in rgba.pixels().zip(pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut()) {
                     let alpha = u32::from(pixel[3]);
@@ -839,19 +850,62 @@ impl Renderer<'_> {
                     to[2] = (u32::from(pixel[2]) * alpha / 255) as u8;
                     to[3] = pixel[3];
                 }
-                // The pixels of the image are those of the layout, 96 DPI: the page draws them at
-                // its own scale, and where its place is.
-                let scale = Transform::from_scale(RASTER, RASTER).post_translate(x, y);
+                // The pixels of the image fill the room the layout gave it.
+                let scale = Transform::from_scale(width * RASTER / pixels as f32, height * RASTER / lines as f32);
+                let at = scale.post_translate(x, y);
                 self.pixmap.draw_pixmap(
                     0,
                     0,
                     pixmap.as_ref(),
                     &PixmapPaint { opacity: 1.0, quality: FilterQuality::Bilinear, ..PixmapPaint::default() },
-                    scale,
+                    at,
                     None,
                 );
             }
         }
+    }
+}
+
+/// What draws the pieces of a page: the paragraphs shaped once for the page, as every line of one
+/// is drawn from the same layout.
+struct Renderer<'a> {
+    painter: Painter<'a>,
+    paras: &'a [Para],
+    tables: &'a [Table],
+    style: &'a PrintStyle,
+    buffers: std::collections::HashMap<usize, Buffer>,
+}
+
+impl Renderer<'_> {
+    fn piece(&mut self, piece: &Placed) {
+        match &piece.kind {
+            PieceKind::Space | PieceKind::Blank => {}
+            PieceKind::Line { para, line, x, background } => {
+                if let Some((x, width, color)) = *background {
+                    self.painter.rect(x, piece.y, width, piece.height, color);
+                }
+                let Some(data) = self.line_data(*para, *line) else { return };
+                // The line keeps where it is in the paragraph: the piece tells where that is.
+                self.painter.run(&self.paras[*para], &data, *x, piece.y - data.line_top);
+            }
+            PieceKind::Rect { x, y, width, height, color } => {
+                self.painter.rect(*x, piece.y + *y, *width, *height, *color);
+            }
+            PieceKind::Picture { x, width, height, source } => {
+                self.painter.picture(*x, piece.y, *width, *height, source);
+            }
+            PieceKind::TableRow { table, row } => self.table_row(*table, *row, piece.y),
+        }
+    }
+
+    /// The line `line` of the paragraph `para`: its paragraph is shaped the first time a line of
+    /// it is drawn on the page.
+    fn line_data(&mut self, para: usize, line: usize) -> Option<LineData> {
+        if !self.buffers.contains_key(&para) {
+            let shaped = shape(&self.paras[para], self.style, self.painter.fonts);
+            self.buffers.insert(para, shaped);
+        }
+        LineData::of(self.buffers.get(&para)?, line)
     }
 
     /// The row `row` of the table `table`, its top at `y` of the layout: the background of a
@@ -861,31 +915,31 @@ impl Renderer<'_> {
         let Some(layout) = table.rows.get(row) else { return };
         let x = table.x;
         if layout.header {
-            self.rect(x, top, table.width, layout.height, LIGHT.bar);
+            self.painter.rect(x, top, table.width, layout.height, LIGHT.bar);
         }
         // The borders of the table and those between its columns.
-        self.rect(x, top, 1.0, layout.height, LIGHT.border);
+        self.painter.rect(x, top, 1.0, layout.height, LIGHT.border);
         let mut edge = x;
         for column in &table.columns {
             edge += column.width;
-            self.rect(edge - 1.0, top, 1.0, layout.height, LIGHT.border);
+            self.painter.rect(edge - 1.0, top, 1.0, layout.height, LIGHT.border);
         }
-        self.rect(x, top + layout.height - 1.0, table.width, 1.0, LIGHT.border);
+        self.painter.rect(x, top + layout.height - 1.0, table.width, 1.0, LIGHT.border);
         if row == 0 {
-            self.rect(x, top, table.width, 1.0, LIGHT.border);
+            self.painter.rect(x, top, table.width, 1.0, LIGHT.border);
         }
         for cell in &layout.cells {
-            let mut y = top + cell.padding;
-            let Some(para) = self.paras.get(cell.para) else { continue };
-            let buffer = shape(para, self.style, self.fonts);
-            for run in buffer.layout_runs() {
+            let mut y = top + cell.vertical;
+            let mut line = 0;
+            while let Some(data) = self.line_data(cell.para, line) {
                 let offset = match cell.align {
-                    md::Align::Center => (cell.width - 2.0 * cell.padding - run.line_w).max(0.0) / 2.0,
-                    md::Align::Right => (cell.width - 2.0 * cell.padding - run.line_w).max(0.0),
+                    md::Align::Center => (cell.width - 2.0 * cell.padding - data.line_w).max(0.0) / 2.0,
+                    md::Align::Right => (cell.width - 2.0 * cell.padding - data.line_w).max(0.0),
                     _ => 0.0,
                 };
-                self.run(para, &run, cell.x + cell.padding + offset, y - run.line_top);
-                y += run.line_height;
+                self.painter.run(&self.paras[cell.para], &data, cell.x + cell.padding + offset, y - data.line_top);
+                y += data.line_height;
+                line += 1;
             }
         }
     }
@@ -933,8 +987,11 @@ fn read_picture(path: &Path) -> Option<Vec<u8>> {
 fn picture_kind(bytes: &[u8]) -> PictureKind {
     let head = String::from_utf8_lossy(&bytes[..bytes.len().min(4096)]);
     let head = head.trim_start_matches('\u{feff}').trim_start();
-    if head.starts_with('<') && head.contains("<svg") && self_contained(head) {
-        return PictureKind::Svg;
+    if head.starts_with('<') && head.contains("<svg") {
+        // The whole file tells whether it refers to another one, which resvg would read.
+        if self_contained(&String::from_utf8_lossy(bytes)) {
+            return PictureKind::Svg;
+        }
     }
     PictureKind::Raster
 }
@@ -979,7 +1036,9 @@ struct Cell {
     para: usize,
     x: f32,
     width: f32,
+    /// The room on each side of the text, and above it.
     padding: f32,
+    vertical: f32,
     align: md::Align,
 }
 
@@ -1035,6 +1094,67 @@ mod tests {
         text_flow("\n\n\n", &style(), &mut fonts, 100.0, &mut paras, &mut pieces, &Cancel::new());
         assert_eq!(pieces.len(), 3);
         assert!(pieces.iter().all(|piece| matches!(piece.kind, PieceKind::Blank)));
+    }
+
+    #[test]
+    fn the_text_of_a_document_is_in_the_mono_font() {
+        let style = style();
+        let mut fonts = FontSystem::new();
+        // The system may lack the font of the editor, and show a fallback: only one with it tells.
+        let has = fonts.db().faces().any(|face| face.families.iter().any(|(name, _)| name == &style.mono_font));
+        if !has {
+            return;
+        }
+        let para = Para::plain("текст".to_owned(), FontRole::Mono, 13.0, 18.0, LIGHT.text);
+        let buffer = shape(&para, &style, &mut fonts);
+        let glyphs: Vec<_> = buffer.layout_runs().flat_map(|run| run.glyphs.to_vec()).collect();
+        assert!(!glyphs.is_empty());
+        for glyph in glyphs {
+            let face = fonts.db().face(glyph.font_id).expect("the face of a glyph");
+            assert!(
+                face.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(&style.mono_font)),
+                "glyph in {:?}, not {}",
+                face.families,
+                style.mono_font
+            );
+        }
+    }
+
+    #[test]
+    fn a_tab_takes_room_to_the_next_stop() {
+        let style = style();
+        let mut fonts = FontSystem::new();
+        let space = shape(&Para::plain(" ".to_owned(), FontRole::Mono, 13.0, 18.0, LIGHT.text), &style, &mut fonts);
+        let Some(space) = space.layout_runs().next().and_then(|run| run.glyphs.first().map(|glyph| glyph.w)) else {
+            return;
+        };
+        if space <= 0.0 {
+            return;
+        }
+        let para = Para::plain("a\tb".to_owned(), FontRole::Mono, 13.0, 18.0, LIGHT.text);
+        let buffer = shape(&para, &style, &mut fonts);
+        let glyphs: Vec<_> = buffer.layout_runs().flat_map(|run| run.glyphs.to_vec()).collect();
+        let b = glyphs.iter().find(|glyph| glyph.start == 2).expect("the letter after the tab");
+        assert_eq!((b.x / space).round(), style.tab_width as f32, "b at {} of {} spaces", b.x, space);
+    }
+
+    #[test]
+    fn the_number_of_a_page_is_drawn_under_the_text() {
+        let band = |page: &Pixmap| {
+            let from = (page.height() as f32 - FOOTER_ROOM * PX * RASTER) as usize;
+            page.data().as_chunks::<4>().0[from * page.width() as usize..]
+                .iter()
+                .filter(|pixel| pixel[..3] != [255, 255, 255])
+                .count()
+        };
+        let mut short = PrintLayout::new(&Source::Text("a".to_owned()), style(), tall_page(), &Cancel::new()).unwrap();
+        let one = short.render_page(0).unwrap();
+        assert_eq!(band(&one), 0, "no number on a page alone");
+        let lines: String = (0..4000).map(|line| format!("line {line}\n")).collect();
+        let mut long = PrintLayout::new(&Source::Text(lines), style(), tall_page(), &Cancel::new()).unwrap();
+        assert!(long.numbered());
+        let first = long.render_page(0).unwrap();
+        assert!(band(&first) > 0, "the number under the text");
     }
 
     #[test]
@@ -1176,14 +1296,58 @@ mod pages {
     /// A table wider than the text stays on the page: it shrinks, its text and its cells.
     #[test]
     fn a_table_wider_than_the_text_stays_on_the_page() {
-        let markdown = "| Кодировка | Описание |\n|---|---|\n| UTF-8 | Очень длинное описание кодировки, которой нет, и ещё длиннее |\n";
+        // Words that cannot break, in a table too wide for a narrow room of text: the table and
+        // its text shrink to it.
+        let markdown = "| a | b |\n|---|---|\n| оченьдлинноесловобезпробелов | unbelievablylongwordthatcannotfit |\n";
         let source = Source::Markdown {
             text: markdown.to_owned(),
             folder: None,
             diagram_error: "The diagram cannot be drawn:".to_owned(),
         };
-        let layout = PrintLayout::new(&source, style(), tall_page(), &Cancel::new()).unwrap();
+        let setup = PageSetup { width: 311.0, height: 396.0, left: 127.0, top: 42.0, right: 127.0, bottom: 42.0 };
+        let mut layout = PrintLayout::new(&source, style(), setup, &Cancel::new()).unwrap();
         assert_eq!(layout.page_count(), 1);
+        let page = layout.render_page(0).unwrap();
+        // The ink of the table stays within the room of the text.
+        let width = layout.setup().content_px().0;
+        let right = (setup.left * PX + width) * RASTER;
+        let ink = page
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .filter_map(|(at, pixel)| (pixel[..3] != [255, 255, 255]).then_some((at as u32 % page.width()) as f32));
+        for x in ink {
+            assert!(x <= right + 1.0, "ink at {x}, the text ends at {right}");
+        }
+    }
+
+    /// A picture wider than the room of the text is drawn within it, not in its own size.
+    #[test]
+    fn a_picture_bigger_than_the_text_shrinks() {
+        let folder = std::env::temp_dir().join(format!("migpad-print-picture-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("wide.png");
+        image::RgbaImage::from_pixel(4000, 100, image::Rgba([255, 0, 0, 255])).save(&path).unwrap();
+        let markdown = format!("![wide]({})", path.to_string_lossy());
+        let source = Source::Markdown { text: markdown, folder: None, diagram_error: String::new() };
+        let setup = PageSetup { width: 300.0, height: 300.0, left: 72.0, top: 72.0, right: 72.0, bottom: 42.5 };
+        let mut layout = PrintLayout::new(&source, style(), setup, &Cancel::new()).unwrap();
+        let page = layout.render_page(0).unwrap();
+        let content = layout.setup();
+        let (width, _) = content.content_px();
+        let right = (content.content_left() + width) * RASTER + 1.0;
+        let mut red = 0;
+        for (at, pixel) in page.data().as_chunks::<4>().0.iter().enumerate() {
+            if pixel[0] > 200 && pixel[1] < 60 && pixel[2] < 60 {
+                red += 1;
+                let x = (at as u32 % page.width()) as f32;
+                assert!(x <= right, "the picture at {x}, the text ends at {right}");
+            }
+        }
+        assert!(red > 0, "the picture is drawn");
+        let _ = std::fs::remove_dir_all(&folder);
     }
 
     /// The room of the columns: each its least, the left shared by those that need it.

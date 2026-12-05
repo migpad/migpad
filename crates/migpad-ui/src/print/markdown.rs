@@ -187,9 +187,11 @@ fn code_block(flow: &mut Flow, code: &str, indent: f32, muted: bool, quote: Opti
     let width = flow.width - indent;
     let background = LIGHT.editor.gutter;
     let code = code.strip_suffix('\n').unwrap_or(code);
+    // The band above the code keeps with the first line of it: a heading does not end the page
+    // with a grey strip.
     flow.pieces.push(Piece {
         height: CODE_PADDING,
-        keep: false,
+        keep: true,
         kind: PieceKind::Rect { x: indent, y: 0.0, width, height: CODE_PADDING, color: background },
     });
     for line in code.split('\n') {
@@ -352,7 +354,7 @@ fn table(
     let color = if muted { LIGHT.text_muted } else { LIGHT.text };
     // Narrower than its least width, the table shrinks whole: its text and the room of its cells.
     let mut scale = 1.0;
-    for _ in 0..3 {
+    for _ in 0..8 {
         let (least, _) = measure_table(flow, header, rows, count, scale, color);
         let total: f32 = least.iter().map(|width| width + 2.0 * CELL_PADDING * scale + 2.0).sum();
         if total <= room {
@@ -390,7 +392,7 @@ fn table(
             let text: f32 = buffer.layout_runs().map(|run| run.line_height).sum();
             height = height.max(text + 2.0 * vertical);
             let align = columns.get(column).copied().unwrap_or(Align::Default);
-            cells.push(Cell { para: at, x, width, padding, align });
+            cells.push(Cell { para: at, x, width, padding, vertical, align });
             x += width;
         }
         rows_layout.push(RowLayout { height, header: is_header, cells });
