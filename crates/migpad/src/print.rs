@@ -169,8 +169,8 @@ mod macos {
         }
     }
 
-    /// The paper and the margins of `info`, as the pages are laid out: the paper turned as its
-    /// orientation says, and what the printer puts ink on.
+    /// The paper and the margins of `info`, as the pages are laid out: the paper — its size
+    /// follows the orientation — and what the printer puts ink on.
     fn setup_of(info: &NSPrintInfo) -> PageSetup {
         // The paper as the panel has it: its width and height already follow the orientation.
         let paper = info.paperSize();
@@ -369,7 +369,10 @@ mod linux {
             Ok(path) => path,
             Err(reason) => return Outcome::Failed(notices::print_failed(&reason)),
         };
-        if open(&path) {
+        // The viewer is started where the window is not: one that fails at once is waited for.
+        let had = path.clone();
+        let opened = cx.background_spawn(async move { open(&had) }).await;
+        if opened {
             Outcome::Done
         } else {
             // The file is there to print from: the notice tells where it is.
@@ -377,14 +380,19 @@ mod linux {
         }
     }
 
+    /// The number of the printing of this copy: each file being written has a name of its own.
+    static PRINTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
     /// Writes the pages to `<temp>/migpad/<name>.pdf`, which is written over each time. The file
-    /// is made beside its name and moved there when it is whole: another window may be printing
-    /// a document of the same name.
+    /// is made beside its name — the name and a number of its own — and moved there when it is
+    /// whole: another window may be printing a document of the same name.
     fn write(layout: &mut PrintLayout, title: &str) -> Result<PathBuf, String> {
         let folder = std::env::temp_dir().join("migpad");
         std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-        let path = folder.join(format!("{}.pdf", file_name(title)));
-        let beside = folder.join(format!(".{}.{}.pdf", file_name(title), std::process::id()));
+        let name = file_name(title);
+        let path = folder.join(format!("{name}.pdf"));
+        let number = PRINTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let beside = folder.join(format!(".{name}.{}.{number}.pdf", std::process::id()));
         let file = std::fs::File::create(&beside).map_err(|error| error.to_string())?;
         let mut out = std::io::BufWriter::new(file);
         let written = layout.write_pdf(&mut out, title).and_then(|()| out.flush());
@@ -392,17 +400,24 @@ mod linux {
             let _ = std::fs::remove_file(&beside);
             return Err(error.to_string());
         }
-        std::fs::rename(&beside, &path).map_err(|error| error.to_string())?;
+        if let Err(error) = std::fs::rename(&beside, &path) {
+            let _ = std::fs::remove_file(&beside);
+            return Err(error.to_string());
+        }
         Ok(path)
     }
 
     /// The name of a file from the title of a document: letters, digits and a few signs, the rest
-    /// as `_`, no longer than fits a file of the system, and "document" where nothing is left.
+    /// as `_`, no longer than fits a file of the system — in bytes, a character whole — and
+    /// "document" where nothing is left.
     fn file_name(title: &str) -> String {
         let name: String = title
             .chars()
             .map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.') { c } else { '_' })
-            .take(120)
+            .scan(0, |bytes, c| {
+                *bytes += c.len_utf8();
+                (*bytes <= 120).then_some(c)
+            })
             .collect();
         let name = name.trim().trim_matches('.').to_owned();
         if name.is_empty() { "document".to_owned() } else { name }
@@ -440,8 +455,11 @@ mod linux {
             assert_eq!(file_name("..."), "document");
             assert_eq!(file_name(""), "document");
             assert_eq!(file_name("план.txt"), "план.txt");
+            // The name fits in bytes of the file system, a character whole.
             let long = "я".repeat(400);
-            assert_eq!(file_name(&long).chars().count(), 120);
+            assert_eq!(file_name(&long).chars().count(), 60);
+            let mixed = format!("{}a", "я".repeat(60));
+            assert_eq!(file_name(&mixed).chars().count(), 60);
         }
     }
 }

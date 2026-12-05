@@ -361,7 +361,7 @@ fn visible(text: &str) -> String {
         .filter(|c| {
             *c == '\t'
                 || (!c.is_control()
-                    && !matches!(c, '\u{00AD}' | '\u{200B}' | '\u{200E}'..='\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{E0000}'..='\u{E0FFF}'))
+                    && !matches!(c, '\u{00AD}' | '\u{200B}' | '\u{200E}'..='\u{200F}' | '\u{2060}'..='\u{2064}'))
         })
         .collect()
 }

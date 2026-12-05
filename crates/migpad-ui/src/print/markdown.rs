@@ -250,9 +250,11 @@ fn code_block(flow: &mut Flow, code: &str, indent: f32, muted: bool, quote: Opti
             });
         }
     }
+    // The band under the code keeps with what the block is followed by: it does not open a page
+    // alone.
     flow.pieces.push(Piece {
         height: CODE_PADDING,
-        keep: false,
+        keep: true,
         kind: PieceKind::Rect { x: indent, y: 0.0, width, height: CODE_PADDING, color: background },
     });
 }
