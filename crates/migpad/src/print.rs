@@ -257,12 +257,14 @@ mod macos {
     }
 
     /// A print operation of a window, with its view and its delegate.
-    type Running = (Retained<NSPrintOperation>, Retained<PrintView>, Retained<PrintDelegate>);
+    type Running = (usize, Retained<NSPrintOperation>, Retained<PrintView>, Retained<PrintDelegate>);
 
     thread_local! {
         /// The print operations of the windows, with their views and delegates, which the system
-        /// allots while they run — AppKit does not keep them itself.
+        /// allots while they run — AppKit does not keep them itself — by their numbers.
         static RUNNING: RefCell<Vec<Running>> = const { RefCell::new(Vec::new()) };
+        /// The number of the next print operation.
+        static NEXT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
     /// Lays the pages out for the panel, and shows it as a sheet of the window: the pages are drawn
@@ -278,9 +280,9 @@ mod macos {
         let state = State { source, style, setup: PageSetup::a4().fit(), layout };
         let done = std::rc::Rc::new(RefCell::new((None, None)));
         let started = cx.update(|window, _| start(state, done.clone(), window));
-        if started.is_err() {
+        let Ok(Ok(id)) = started else {
             return Outcome::Failed(notices::print_failed("the print panel did not open"));
-        }
+        };
         tell(workspace, document, Some(notices::print_printing()), cx);
         // The panel is a sheet: the operation says when it is done.
         poll_fn(|task| {
@@ -294,6 +296,8 @@ mod macos {
             }
         })
         .await;
+        // The operation is over: its view, with the pages laid out in it, goes.
+        RUNNING.with_borrow_mut(|running| running.retain(|(number, ..)| *number != id));
         Outcome::Done
     }
 
@@ -302,7 +306,7 @@ mod macos {
         state: State,
         done: std::rc::Rc<RefCell<(Option<bool>, Option<Waker>)>>,
         window: &Window,
-    ) -> Result<(), ()> {
+    ) -> Result<usize, ()> {
         let mtm = MainThreadMarker::new().ok_or(())?;
         let RawWindowHandle::AppKit(handle) = HasWindowHandle::window_handle(window).map_err(|_| ())?.as_raw() else {
             return Err(());
@@ -329,8 +333,13 @@ mod macos {
                 ptr::null_mut(),
             );
         }
-        RUNNING.with_borrow_mut(|running| running.push((operation, view, delegate)));
-        Ok(())
+        let id = NEXT.with(|next| {
+            let id = next.get();
+            next.set(id + 1);
+            id
+        });
+        RUNNING.with_borrow_mut(|running| running.push((id, operation, view, delegate)));
+        Ok(id)
     }
 }
 
