@@ -444,6 +444,7 @@ mod windows {
 
     /// The pages are laid out, the dialog of the system asks for the printer and what to print,
     /// and the pages go to it on a thread of their own, as GDI prints them.
+    #[allow(clippy::too_many_arguments)]
     pub async fn print(
         layout: PrintLayout,
         source: Source,
@@ -677,16 +678,18 @@ mod windows {
             // them as they are, without alpha.
             pixels.extend_from_slice(&[pixel[2], pixel[1], pixel[0], 255]);
         }
-        let mut info = BITMAPINFO::default();
-        info.bmiHeader = BITMAPINFOHEADER {
-            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            // Upward: the first row of the pixels is the top of the page.
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB,
-            ..BITMAPINFOHEADER::default()
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                // Upward: the first row of the pixels is the top of the page.
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB,
+                ..BITMAPINFOHEADER::default()
+            },
+            ..BITMAPINFO::default()
         };
         (pixels, info)
     }
