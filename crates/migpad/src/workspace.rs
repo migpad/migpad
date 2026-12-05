@@ -19,9 +19,10 @@ use migpad_core::line_ending::LineEnding;
 use migpad_core::state::TabState;
 use migpad_core::state::session::{Rect, WindowMode, WindowState};
 use migpad_core::text::TextStore;
-use migpad_editor::{ContextMenuEvent, EditorView};
+use migpad_editor::{ContextMenuEvent, EditorSettings, EditorView};
 use migpad_ui::markdown::PreviewEvent;
 use migpad_ui::notification::NotificationBar;
+use migpad_ui::print::{PrintStyle, Source};
 use migpad_ui::{
     Button, ContextMenu, DraggedTab, ItemSpec, MarkdownPreview, MenuBar, Segmented, TabBar, TabInfo, theme,
 };
@@ -198,6 +199,8 @@ pub struct Workspace {
     menu_format: Option<(EntityId, Format)>,
     /// The context menu open over the window until it closes, and the view it is of.
     context_menu: Option<(Entity<ContextMenu>, EntityId, Subscription)>,
+    /// The printing of the document, while it goes: another Print waits for it.
+    printing: Option<crate::print::PrintJob>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -291,6 +294,7 @@ impl Workspace {
             go_to_shown: false,
             menu_format: None,
             context_menu: None,
+            printing: None,
             _subscriptions: vec![activation, appearance, moved],
         };
         workspace.settle(0, first.selection, first.notice, window, cx);
@@ -749,6 +753,66 @@ impl Workspace {
         }
     }
 
+    /// Whether the document of the active tab can be printed: it is there, and not still loading.
+    pub fn can_print(&self, cx: &App) -> bool {
+        !self.document().read(cx).is_preview()
+    }
+
+    /// File ▸ Print: the document of the active tab — its text, or its page as the preview shows
+    /// it — is laid out for paper in the background and printed as the system prints. A document
+    /// larger than a large file is not printed; a second Print waits for the first.
+    pub fn print(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.printing.is_some() {
+            return;
+        }
+        let index = self.tabs.active_index();
+        let previewing = self.previewing(cx);
+        let pages = {
+            let Some(tab) = self.tabs.get(index) else { return };
+            let doc = tab.document.read(cx);
+            if doc.is_preview() {
+                return;
+            }
+            if doc.is_large() {
+                None
+            } else {
+                // The pages are of the document as it is now, changes and all; the Markdown as it
+                // shows.
+                let text = doc.text();
+                let text = String::from_utf8_lossy(&text.to_vec(0..text.len())).into_owned();
+                let source = if previewing {
+                    let folder = doc.path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+                    Source::Markdown { text, folder, diagram_error: tr(Key::MarkdownDiagramError).to_owned() }
+                } else {
+                    Source::Text(text)
+                };
+                let title = doc
+                    .path
+                    .as_deref()
+                    .and_then(Path::file_name)
+                    .map_or_else(|| tr(Key::FileUntitled).to_owned(), |name| name.to_string_lossy().into_owned());
+                Some((source, title, tab.document.entity_id()))
+            }
+        };
+        let Some((source, title, document)) = pages else {
+            self.notify_tab(index, notices::print_too_large(), cx);
+            return;
+        };
+        let settings = EditorSettings::current(cx);
+        let style = PrintStyle::new(settings.font.as_deref(), settings.font_size, settings.tab_width);
+        let cancel = migpad_ui::print::Cancel::new();
+        self.notify_tab(index, notices::print_preparing(), cx);
+        let task = crate::print::run(source, style, title, cancel.clone(), document, window, cx);
+        self.printing = Some(crate::print::PrintJob { cancel, _task: task });
+        cx.notify();
+    }
+
+    /// The printing of the window is over, whatever it told: another Print can start.
+    pub(crate) fn print_finished(&mut self, cx: &mut Context<Self>) {
+        self.printing = None;
+        cx.notify();
+    }
+
     /// Shows a notification over the text of the active tab.
     pub fn notify(&mut self, notice: Notice, cx: &mut Context<Self>) {
         let index = self.tabs.active_index();
@@ -839,6 +903,13 @@ impl Workspace {
             NoticeAction::LoadFromDisk => self.read_again(index, None, window, cx),
             NoticeAction::KeepMine => self.keep_mine(index, cx),
             NoticeAction::OpenSettings => cx.defer(settings::open_file),
+            NoticeAction::CancelPrint => {
+                // What lays the pages out stops: nothing is printed, and the notice of it is gone.
+                if let Some(printing) = self.printing.take() {
+                    printing.cancel.stop();
+                }
+                self.clear_notices(index, Topic::Print, cx);
+            }
         }
     }
 
@@ -1045,7 +1116,7 @@ impl Workspace {
     }
 
     /// Shows a notification over the text of the tab with `document`.
-    fn notify_document(&mut self, document: EntityId, notice: Notice, cx: &mut Context<Self>) {
+    pub(crate) fn notify_document(&mut self, document: EntityId, notice: Notice, cx: &mut Context<Self>) {
         if let Some(index) = self.tab_of(document) {
             self.notify_tab(index, notice, cx);
         }

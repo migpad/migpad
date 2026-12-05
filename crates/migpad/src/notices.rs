@@ -52,6 +52,8 @@ pub enum Topic {
     Settings,
     /// Bytes of the file that could not be decoded.
     Losses,
+    /// The printing of the document.
+    Print,
 }
 
 /// What a button of a notification does.
@@ -71,6 +73,8 @@ pub enum NoticeAction {
     KeepMine,
     /// Opens the file of the settings in a tab.
     OpenSettings,
+    /// Stops laying the pages out for printing, before anything is printed.
+    CancelPrint,
 }
 
 impl NoticeAction {
@@ -83,6 +87,7 @@ impl NoticeAction {
             NoticeAction::LoadFromDisk => Key::NoticeLoadFromDisk,
             NoticeAction::KeepMine => Key::NoticeKeepMine,
             NoticeAction::OpenSettings => Key::SettingsOpenFile,
+            NoticeAction::CancelPrint => Key::NoticeCancelPrint,
         })
     }
 }
@@ -159,6 +164,41 @@ pub fn save_failed(doc: &Document, path: &Path, format: Format, error: &SaveErro
         SaveError::Preview | SaveError::ReadOnly => return None,
     };
     Some(Notice { target: Some(SaveTarget { path: path.to_owned(), format }), ..notice })
+}
+
+/// The pages of the document are being laid out for printing.
+pub fn print_preparing() -> Notice {
+    Notice {
+        severity: Severity::Info,
+        message: tr(Key::NoticePrintPreparing).to_owned(),
+        topic: Some(Topic::Print),
+        actions: vec![NoticeAction::CancelPrint],
+        target: None,
+    }
+}
+
+/// The pages are laid out: the document is being printed.
+pub fn print_printing() -> Notice {
+    Notice { topic: Some(Topic::Print), ..Notice::new(Severity::Info, tr(Key::NoticePrintPrinting).to_owned()) }
+}
+
+/// The document is too large to print: the pages of a large file are not laid out.
+pub fn print_too_large() -> Notice {
+    Notice { topic: Some(Topic::Print), ..Notice::new(Severity::Warning, tr(Key::NoticePrintTooLarge).to_owned()) }
+}
+
+/// The document could not be printed.
+pub fn print_failed(reason: &str) -> Notice {
+    let message = fill(Key::NoticePrintFailed, &[("reason", reason)]);
+    Notice { topic: Some(Topic::Print), ..Notice::new(Severity::Error, message) }
+}
+
+/// The PDF of the pages is there to print from, and could not be opened.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn print_pdf_saved(path: &Path) -> Notice {
+    let path = path.display().to_string();
+    let message = fill(Key::NoticePrintPdfSaved, &[("path", path.as_str())]);
+    Notice { topic: Some(Topic::Print), ..Notice::new(Severity::Warning, message) }
 }
 
 impl Notice {

@@ -11,7 +11,7 @@ use crate::strings::Key;
 use crate::windows;
 use crate::workspace::{Workspace, open_options};
 
-actions!(file, [NewTab, NewWindow, Open, Save, SaveAs, ReopenClosed, CloseTab, CloseWindow, ClearRecent]);
+actions!(file, [NewTab, NewWindow, Open, Save, SaveAs, Print, ReopenClosed, CloseTab, CloseWindow, ClearRecent]);
 
 /// Opens a recent file, in the encoding it had and with the selection where it was.
 #[derive(Clone, Debug, PartialEq, gpui::Action)]
@@ -103,6 +103,12 @@ impl Module for FileModule {
             .keys(by_os(&["cmd-shift-s"], &["ctrl-shift-s"], &["ctrl-shift-s"]))
             .enabled(|workspace, cx| workspace.editable(cx));
         registry.add(save_as, menu(2));
+        // What has no file as a text — a page of Markdown — prints as it shows; a file still
+        // loading has nothing to print.
+        let print = Command::new("file.print", Key::FilePrint, Print)
+            .keys(by_os(&["cmd-p"], &["ctrl-p"], &["ctrl-p"]))
+            .enabled(|workspace, cx| workspace.can_print(cx));
+        registry.add(print, menu(2));
         let close_tab = Command::new("file.close_tab", Key::FileCloseTab, CloseTab).keys(by_os(
             &["cmd-w"],
             &["ctrl-w", "ctrl-f4"],
@@ -128,6 +134,7 @@ impl Module for FileModule {
                 workspace.save_as_active(window, cx);
             }
         });
+        registry.on_window_action(|workspace, _: &Print, window, cx| workspace.print(window, cx));
         registry.on_window_action(|workspace, _: &ReopenClosed, window, cx| workspace.reopen_closed(0, window, cx));
         registry
             .on_window_action(|workspace, at: &ReopenClosedAt, window, cx| workspace.reopen_closed(at.0, window, cx));

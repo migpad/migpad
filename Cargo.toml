@@ -21,6 +21,16 @@ gpui = { package = "gpui-pre", version = "=0.3.7" }
 # Without `font-kit` there is no text on macOS; without `wayland` and `x11` there is no window on Linux.
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.7", features = ["font-kit", "wayland", "x11"] }
 
+# The pages of printing, without GPUI so that they can be made in the background and tested: the
+# text laid out as GPUI lays it out, the pages as pixels at 300 DPI, SVG — Mermaid diagrams and
+# images of SVG — drawn by resvg, and the stream of the PDF on Linux. All these are in the tree of
+# GPUI already, with these versions and features: no new packages.
+cosmic-text = "0.19"
+flate2 = "1.1"
+resvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+tiny-skia = "0.11"
+usvg = { version = "0.46", default-features = false, features = ["text", "system-fonts", "memmap-fonts"] }
+
 # macOS: blocks of Objective-C, for the system calls that take them; GPUI has this version too.
 block2 = "0.6"
 chardetng = "1.0"
@@ -30,8 +40,9 @@ encoding_rs = "0.8.42"
 # The width of the text of Mermaid diagrams in the fonts of the system, as resvg draws it: the fonts found. GPUI has
 # this version too, with these features: no new packages.
 fontdb = "0.23"
-# Linux: the icon of the windows, which X11 takes from the window; GPUI has this version too.
-image = { version = "0.25", default-features = false, features = ["png"] }
+# The icon of the windows, which X11 takes from the window, and the images of printed pages: png,
+# jpeg, gif, webp and bmp. GPUI has this version too: no new packages.
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
 libc = "0.2"
 memchr = "2.8"
 # Mermaid diagrams of the Markdown preview as SVG: Mermaid.js rewritten in Rust. Only the diagrams of the preview,
@@ -58,6 +69,7 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSAppearance",
     "NSApplication",
     "NSAttributedString",
+    "NSBitmapImageRep",
     "NSBox",
     "NSButton",
     "NSCell",
@@ -68,12 +80,17 @@ objc2-app-kit = { version = "0.3.2", default-features = false, features = [
     "NSFontManager",
     "NSGraphics",
     "NSGridView",
+    "NSImage",
+    "NSImageRep",
     "NSLayoutAnchor",
     "NSLayoutConstraint",
     "NSMenu",
     "NSMenuItem",
     "NSParagraphStyle",
     "NSPopUpButton",
+    "NSPrintInfo",
+    "NSPrintOperation",
+    "NSPrintPanel",
     "NSResponder",
     "NSScreen",
     "NSStackView",

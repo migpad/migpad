@@ -9,6 +9,7 @@ pub mod markdown;
 mod menu;
 pub mod menu_bar;
 pub mod notification;
+pub mod print;
 pub mod segmented;
 pub mod status_bar;
 pub mod tab_bar;
