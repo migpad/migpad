@@ -523,9 +523,20 @@ fn paginate(pieces: Vec<Piece>, height: f32) -> Vec<Page> {
         if let PieceKind::TableRow { table, row: 0 } = piece.kind {
             headers.insert(table, piece.clone());
         }
-        // A heading or a marker of a list stays with what follows it.
-        let next = pieces[index + 1..].iter().find(|piece| !piece.is_space()).map_or(0.0, |piece| piece.height);
-        let keeps = piece.keep && y > 0.0 && y + piece.height + next > height;
+        // A heading or a marker of a list stays with what follows it — and a heading after it
+        // with what follows that.
+        let needed = piece.height
+            + pieces[index + 1..]
+                .iter()
+                .filter(|piece| !piece.is_space())
+                .take_while(|piece| piece.keep)
+                .map(|piece| piece.height)
+                .sum::<f32>()
+            + pieces[index + 1..]
+                .iter()
+                .find(|piece| !piece.is_space() && !piece.keep)
+                .map_or(0.0, |piece| piece.height);
+        let keeps = piece.keep && y > 0.0 && y + needed > height;
         let fits = y + piece.height <= height;
         if !fits || keeps {
             pages.push(std::mem::take(&mut page));
