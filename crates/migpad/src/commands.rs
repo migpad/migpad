@@ -708,6 +708,18 @@ mod tests {
     }
 
     #[test]
+    fn printing_is_in_the_file_menu_with_its_key() {
+        let registry = registry();
+        let placement =
+            registry.placements.iter().find(|placement| matches!(placement.entry, Entry::Command("file.print")));
+        assert_eq!(placement.map(|placement| (placement.menu, placement.group)), Some((MenuId::File, 2)));
+        let command = registry.command("file.print");
+        let keys: &[&str] = if cfg!(target_os = "macos") { &["cmd-p"] } else { &["ctrl-p"] };
+        assert_eq!(command.keys, keys);
+        assert!(command.enabled.is_some(), "a file still loading cannot be printed");
+    }
+
+    #[test]
     fn keys_are_bound_once_with_the_editor() {
         let mut seen = HashMap::new();
         for binding in registry().key_bindings().into_iter().chain(migpad_editor::key_bindings()) {

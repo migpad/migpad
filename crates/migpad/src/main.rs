@@ -25,6 +25,7 @@ mod native_settings;
 mod native_window;
 mod notices;
 mod own_settings;
+mod print;
 mod prompt;
 mod recent;
 mod session;

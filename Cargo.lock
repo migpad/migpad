@@ -3569,6 +3569,7 @@ dependencies = [
  "raw-window-handle",
  "sha2",
  "sys-locale",
+ "tiny-skia",
  "toml_edit 0.25.17+spec-1.1.0",
  "windows-sys 0.61.2",
 ]
@@ -3605,9 +3606,16 @@ dependencies = [
 name = "migpad-ui"
 version = "0.1.6-dev"
 dependencies = [
+ "cosmic-text",
+ "flate2",
+ "fontdb",
  "gpui-pre",
+ "image",
  "migpad-core",
  "migpad-editor",
+ "resvg",
+ "tiny-skia",
+ "usvg",
 ]
 
 [[package]]
