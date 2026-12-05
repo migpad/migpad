@@ -340,7 +340,7 @@ mod linux {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
-    use gpui::{AsyncWindowContext, EntityId, WeakEntity};
+    use gpui::{AppContext as _, AsyncWindowContext, EntityId, WeakEntity};
     use migpad_ui::print::PrintLayout;
 
     use super::{Outcome, tell};
@@ -482,8 +482,8 @@ mod windows {
         };
         let hdc = chosen.hdc;
         let dpi = |index| unsafe { GetDeviceCaps(hdc, index as i32) }.max(1) as f32;
-        let area = unsafe { GetDeviceCaps(hdc, HORZRES) }.max(1);
-        let height = unsafe { GetDeviceCaps(hdc, VERTRES) }.max(1);
+        let area = unsafe { GetDeviceCaps(hdc, HORZRES as i32) }.max(1);
+        let height = unsafe { GetDeviceCaps(hdc, VERTRES as i32) }.max(1);
         // The room the printer puts ink on, in points: the page of the layout.
         let setup = PageSetup {
             width: area as f32 * 72.0 / dpi(LOGPIXELSX),
