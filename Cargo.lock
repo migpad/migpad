@@ -3549,7 +3549,7 @@ dependencies = [
 
 [[package]]
 name = "migpad"
-version = "0.1.6-dev"
+version = "0.1.6"
 dependencies = [
  "base64 0.22.1",
  "block2 0.6.2",
@@ -3576,7 +3576,7 @@ dependencies = [
 
 [[package]]
 name = "migpad-core"
-version = "0.1.6-dev"
+version = "0.1.6"
 dependencies = [
  "chardetng",
  "encoding_rs",
@@ -3594,7 +3594,7 @@ dependencies = [
 
 [[package]]
 name = "migpad-editor"
-version = "0.1.6-dev"
+version = "0.1.6"
 dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
@@ -3604,7 +3604,7 @@ dependencies = [
 
 [[package]]
 name = "migpad-ui"
-version = "0.1.6-dev"
+version = "0.1.6"
 dependencies = [
  "cosmic-text",
  "flate2",
