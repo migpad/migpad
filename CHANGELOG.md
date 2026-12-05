@@ -2,6 +2,12 @@
 
 What changed in each version of MigPad. MigPad follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.6] — 2026-12-06
+
+### Features
+
+- Print the document as text or as its Markdown page ([#49](https://github.com/migpad/migpad/pull/49))
+
 ## [0.1.5] — 2026-12-04
 
 ### Fixes
