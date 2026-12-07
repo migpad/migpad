@@ -481,7 +481,7 @@ mod windows {
     use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
     use windows_sys::Win32::UI::Controls::Dialogs::{
         PD_ALLPAGES, PD_NOSELECTION, PD_PAGENUMS, PD_RESULT_PRINT, PD_RETURNDC, PD_USEDEVMODECOPIESANDCOLLATE,
-        PRINTDLGEXW, PRINTPAGERANGE, PrintDlgExW,
+        PRINTDLGEXW, PRINTPAGERANGE, PrintDlgExW, START_PAGE_GENERAL,
     };
 
     use super::{Outcome, tell};
@@ -589,23 +589,33 @@ mod windows {
         }
     }
 
+    /// What the dialog of the system starts with: the printer and the paper of the system, and
+    /// all the pages to begin with — the range of them fills the Pages choice, which the dialog
+    /// itself picks when the user does. The General page is the one shown first: `nStartPage`
+    /// must be its number, `START_PAGE_GENERAL`, and not the zero the structure is made with —
+    /// with zero the dialog fails with `E_INVALIDARG`.
+    fn request(pages: u32, owner: Option<isize>, range: &mut [PRINTPAGERANGE]) -> PRINTDLGEXW {
+        PRINTDLGEXW {
+            lStructSize: std::mem::size_of::<PRINTDLGEXW>() as u32,
+            hwndOwner: owner.map_or(ptr::null_mut(), |hwnd| hwnd as HWND),
+            Flags: PD_RETURNDC | PD_ALLPAGES | PD_NOSELECTION | PD_USEDEVMODECOPIESANDCOLLATE,
+            nPageRanges: range.len() as u32,
+            nMaxPageRanges: range.len() as u32,
+            lpPageRanges: range.as_mut_ptr(),
+            nMinPage: 1,
+            nMaxPage: pages,
+            nCopies: 1,
+            nStartPage: START_PAGE_GENERAL,
+            ..PRINTDLGEXW::default()
+        }
+    }
+
     /// The dialog of printing of the system: the printer, the paper, the copies and the pages —
     /// all of them to begin with; nothing if it is cancelled.
     fn show_dialog(pages: usize, owner: Option<isize>) -> Result<Chosen, Ended> {
         let pages = pages.max(1) as u32;
         let mut range = [PRINTPAGERANGE { nFromPage: 1, nToPage: pages }];
-        let mut dialog = PRINTDLGEXW {
-            lStructSize: std::mem::size_of::<PRINTDLGEXW>() as u32,
-            hwndOwner: owner.map_or(ptr::null_mut(), |hwnd| hwnd as HWND),
-            Flags: PD_RETURNDC | PD_ALLPAGES | PD_PAGENUMS | PD_NOSELECTION | PD_USEDEVMODECOPIESANDCOLLATE,
-            nPageRanges: 1,
-            nMaxPageRanges: 1,
-            lpPageRanges: range.as_mut_ptr(),
-            nMinPage: 1,
-            nMaxPage: pages,
-            nCopies: 1,
-            ..PRINTDLGEXW::default()
-        };
+        let mut dialog = request(pages, owner, &mut range);
         // SAFETY: the dialog is filled in, with a page range that lives until it closes.
         let result = unsafe { PrintDlgExW(&mut dialog) };
         if result < 0 {
@@ -773,5 +783,30 @@ mod windows {
     /// `text` for the functions of Windows that take it: a string that ends with a zero.
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// The General page first and all the pages: a zero `nStartPage` makes the dialog fail
+        /// with `E_INVALIDARG`; the page ranges it asks for are there — one range, the pages
+        /// themselves — while the Pages choice is the dialog's to set when the user picks it.
+        #[test]
+        fn the_dialog_starts_on_the_general_page_with_all_the_pages() {
+            let mut ranges = [PRINTPAGERANGE { nFromPage: 1, nToPage: 5 }];
+            let dialog = request(5, Some(1), &mut ranges);
+            assert_eq!(dialog.lStructSize as usize, std::mem::size_of::<PRINTDLGEXW>());
+            assert_eq!(dialog.nStartPage, START_PAGE_GENERAL);
+            assert_eq!((dialog.nPageRanges, dialog.nMaxPageRanges), (1, 1));
+            assert_eq!(dialog.lpPageRanges, ranges.as_mut_ptr());
+            assert_eq!((dialog.nMinPage, dialog.nMaxPage, dialog.nCopies), (1, 5, 1));
+            assert_eq!(dialog.dwResultAction, 0);
+            assert_eq!(dialog.Flags & PD_PAGENUMS, 0);
+            assert_eq!(
+                dialog.Flags & (PD_RETURNDC | PD_NOSELECTION | PD_USEDEVMODECOPIESANDCOLLATE),
+                PD_RETURNDC | PD_NOSELECTION | PD_USEDEVMODECOPIESANDCOLLATE
+            );
+        }
     }
 }
