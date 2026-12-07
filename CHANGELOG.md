@@ -2,6 +2,12 @@
 
 What changed in each version of MigPad. MigPad follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.7] — 2026-12-07
+
+### Fixes
+
+- Open the print dialog on the General page in Windows ([#52](https://github.com/migpad/migpad/pull/52))
+
 ## [0.1.6] — 2026-12-06
 
 ### Features
